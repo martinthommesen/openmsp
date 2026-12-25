@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -18,26 +17,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
-
-func (st *State) onCallCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
-	if strings.TrimSpace(key) == "" {
-		return tenantScope{}, connect.NewError(connect.CodeInvalidArgument, errors.New("an idempotency key is required"))
-	}
-	return st.tenantScope(ctx, h, tenant, PermManageWorkItemOps, true)
-}
-
-// PostgreSQL appends the audit within the command transaction. Memory callers
-// hold the state lock and apply their change only after the audit succeeds.
-func (st *State) onCallAudit(ctx context.Context, scope tenantScope, action, uri string, payload map[string]any) (*v1.AuditSeal, error) {
-	if st.PGStore != nil {
-		return st.AppendAuditContext(ctx, scope.session, scope.tenant, scope.caller, action, uri, payload)
-	}
-	seal := st.appendAuditLocked(scope.tenant, scope.caller, action, uri, payload)
-	if seal == nil {
-		return nil, errors.New("could not record the on-call change")
-	}
-	return seal, nil
-}
 
 func (st *State) pagingReferencesLocked(tenant, kind, target string) bool {
 	for _, p := range st.escalationPolicies[tenant] {
@@ -64,7 +43,7 @@ func (st *State) reviewedScheduleLocked(tenant, key string, version int64) (int,
 
 func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *connect.Request[v1.UpsertOnCallScheduleRequest]) (*connect.Response[v1.UpsertOnCallScheduleResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +100,7 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 			sc.Version++
 			sc.UpdatedAt = timestamppb.Now()
 		}
-		seal, err := st.onCallAudit(ctx, scope, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sc.Id, map[string]any{
+		seal, err := st.commandAudit(ctx, scope, "oncall.schedule_upserted", "openmsp://oncall_schedule/"+sc.Id, map[string]any{
 			"name": name, "team_id": team, "timezone": zone, "version": sc.Version,
 		})
 		if err != nil {
@@ -140,7 +119,7 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 
 func (s *ControlPlaneServer) DeleteOnCallSchedule(ctx context.Context, req *connect.Request[v1.DeleteOnCallScheduleRequest]) (*connect.Response[v1.DeleteOnCallScheduleResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +146,7 @@ func (s *ControlPlaneServer) DeleteOnCallSchedule(ctx context.Context, req *conn
 				return nil, oncall.ErrScheduleInUse
 			}
 		}
-		seal, err := st.onCallAudit(ctx, scope, "oncall.schedule_deleted", "openmsp://oncall_schedule/"+key, map[string]any{"version": m.ExpectedVersion})
+		seal, err := st.commandAudit(ctx, scope, "oncall.schedule_deleted", "openmsp://oncall_schedule/"+key, map[string]any{"version": m.ExpectedVersion})
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +165,7 @@ func (st *State) bumpScheduleLocked(tenant string, idx int) {
 
 func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *connect.Request[v1.CreateOnCallOverrideRequest]) (*connect.Response[v1.CreateOnCallOverrideResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +207,7 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 			ov.CreatedAt = timestamppb.Now()
 		}
 		version := m.ExpectedScheduleVersion + 1
-		seal, err := st.onCallAudit(ctx, scope, "oncall.override_created", "openmsp://oncall_override/"+ov.Id, map[string]any{
+		seal, err := st.commandAudit(ctx, scope, "oncall.override_created", "openmsp://oncall_override/"+ov.Id, map[string]any{
 			"schedule_id": key, "schedule_version": version, "responder": subject, "starts_at": start.Format(time.RFC3339Nano), "ends_at": end.Format(time.RFC3339Nano),
 		})
 		if err != nil {
@@ -244,7 +223,7 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 
 func (s *ControlPlaneServer) DeleteOnCallOverride(ctx context.Context, req *connect.Request[v1.DeleteOnCallOverrideRequest]) (*connect.Response[v1.DeleteOnCallOverrideResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +255,7 @@ func (s *ControlPlaneServer) DeleteOnCallOverride(ctx context.Context, req *conn
 			}
 		}
 		version := m.ExpectedScheduleVersion + 1
-		seal, err := st.onCallAudit(ctx, scope, "oncall.override_deleted", "openmsp://oncall_override/"+key, map[string]any{"schedule_id": schedule, "schedule_version": version})
+		seal, err := st.commandAudit(ctx, scope, "oncall.override_deleted", "openmsp://oncall_override/"+key, map[string]any{"schedule_id": schedule, "schedule_version": version})
 		if err != nil {
 			return nil, err
 		}
@@ -332,7 +311,7 @@ func (st *State) checkPolicyLocked(p *v1.EscalationPolicy) (int, error) {
 
 func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *connect.Request[v1.UpsertEscalationPolicyRequest]) (*connect.Response[v1.UpsertEscalationPolicyResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +358,7 @@ func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *co
 			p.Version++
 			p.UpdatedAt = timestamppb.Now()
 		}
-		seal, err := st.onCallAudit(ctx, scope, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+p.Id, map[string]any{
+		seal, err := st.commandAudit(ctx, scope, "oncall.escalation_policy_upserted", "openmsp://escalation_policy/"+p.Id, map[string]any{
 			"name": name, "team_id": team, "steps": len(steps), "version": p.Version, "repeat_cycles": p.RepeatCycles, "auto_trigger_max_priority": p.AutoTriggerMaxPriority, "trigger_on_sla_warning": p.TriggerOnSlaWarning, "final_step_timeout_seconds": timeout,
 		})
 		if err != nil {
@@ -398,7 +377,7 @@ func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *co
 
 func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *connect.Request[v1.DeleteEscalationPolicyRequest]) (*connect.Response[v1.DeleteEscalationPolicyResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +418,7 @@ func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *co
 		if archive {
 			action = "oncall.escalation_policy_archived"
 		}
-		seal, err := st.onCallAudit(ctx, scope, action, "openmsp://escalation_policy/"+key, map[string]any{"version": m.ExpectedVersion})
+		seal, err := st.commandAudit(ctx, scope, action, "openmsp://escalation_policy/"+key, map[string]any{"version": m.ExpectedVersion})
 		if err != nil {
 			return nil, err
 		}

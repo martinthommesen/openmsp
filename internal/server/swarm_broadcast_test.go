@@ -56,7 +56,7 @@ func TestSwarmRetryUsesOriginalChildren(t *testing.T) {
 	master := create("Checkout")
 	attach := func(child string, enabled bool) {
 		t.Helper()
-		_, err := client.AttachToMajorIncidentSwarm(ctx, v101AuthReq(&v1.AttachToMajorIncidentSwarmRequest{MasterTenantId: tenant, MasterWorkItemId: master, ChildTenantId: tenant, ChildWorkItemId: child, PropagateSanitizedUpdates: enabled}, token))
+		_, err := client.AttachToMajorIncidentSwarm(ctx, v101AuthReq(&v1.AttachToMajorIncidentSwarmRequest{IdempotencyKey: "attach/" + child, MasterTenantId: tenant, MasterWorkItemId: master, ChildTenantId: tenant, ChildWorkItemId: child, PropagateSanitizedUpdates: enabled}, token))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +136,7 @@ func TestPostgresSwarmResumesAcrossInstances(t *testing.T) {
 	for i := range 3 {
 		child := create(fmt.Sprintf("Report %d", i))
 		kids = append(kids, child)
-		if err := s.PGStore.AttachToIncidentSwarm(ctx, sess, sess.ProviderID, tenant, master.Id, tenant, child.Id, true); err != nil {
+		if err := s.PGStore.AttachToIncidentSwarm(ctx, sess, postgres.SwarmTickets{MasterTenantID: tenant, MasterID: master.Id, ChildTenantID: tenant, ChildID: child.Id}, "", id.NewV7(), true); err != nil {
 			t.Fatal(err)
 		}
 	}

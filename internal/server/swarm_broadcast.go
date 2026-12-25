@@ -10,8 +10,8 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -27,6 +27,9 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 	if strings.TrimSpace(msg.IdempotencyKey) == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("idempotency_key is required for broadcasts"))
 	}
+	if strings.TrimSpace(msg.SanitizedPublicMessageMd) == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a sanitized public message is required"))
+	}
 	tenant := s.State.ResolveTenantIDContext(ctx, msg.MasterTenantId)
 	master, sess, err := s.loadAuthorizedWorkItemContext(ctx, caller, tenant, msg.MasterWorkItemId, PermManageWorkItemOps, true, "")
 	if err != nil {
@@ -40,14 +43,14 @@ func (s *ControlPlaneServer) BroadcastSwarmUpdate(ctx context.Context, req *conn
 func (s *ControlPlaneServer) broadcastSwarm(ctx context.Context, caller CallerPrincipal, sess postgres.SessionContext, master *v1.WorkItem, msg *v1.BroadcastSwarmUpdateRequest) (*connect.Response[v1.BroadcastSwarmUpdateResponse], error) {
 	const method = openmspv1connect.OperationsServiceBroadcastSwarmUpdateProcedure
 	plan, err := runIdempotent(ctx, s.State, caller, master.TenantId, method+"/recipients", msg.IdempotencyKey, msg, func(ctx context.Context) (*v1.BroadcastSwarmUpdateResponse, error) {
-		children, err := s.swarmChildren(ctx, caller, sess, master.TenantId, master.Id)
+		children, err := s.swarmChildren(ctx, tenantScope{tenant: master.TenantId, caller: caller, session: sess}, master.Id, PermManageWorkItemOps)
 		if err != nil {
 			return nil, err
 		}
 		result := &v1.BroadcastSwarmUpdateResponse{OperationId: id.NewV7()}
 		for _, child := range children {
 			if child.PropagateSanitizedUpdates {
-				result.Outcomes = append(result.Outcomes, &v1.SwarmChildOutcome{ChildTenantId: child.ChildTenantId, ChildWorkItemId: child.ChildWorkItemId})
+				result.Outcomes = append(result.Outcomes, &v1.SwarmChildOutcome{ChildTenantId: child.ChildTenantId, ChildWorkItemId: child.ChildWorkItemId, MembershipId: child.MembershipId})
 			}
 		}
 		return result, nil
@@ -75,7 +78,7 @@ func (s *ControlPlaneServer) broadcastSwarm(ctx context.Context, caller CallerPr
 			if changed {
 				status = v1.SwarmChildStatus_SWARM_CHILD_STATUS_UPDATED
 			}
-			return &v1.SwarmChildOutcome{ChildTenantId: tenant, ChildWorkItemId: ticket, Status: status}, nil
+			return &v1.SwarmChildOutcome{ChildTenantId: tenant, ChildWorkItemId: ticket, MembershipId: target.MembershipId, Status: status}, nil
 		})
 		if err != nil {
 			failed++
@@ -109,24 +112,6 @@ func (s *ControlPlaneServer) broadcastSwarm(ctx context.Context, caller CallerPr
 	})
 }
 
-func (s *ControlPlaneServer) swarmChildren(ctx context.Context, caller CallerPrincipal, sess postgres.SessionContext, tenant, masterID string) ([]*v1.SwarmChildSummary, error) {
-	if s.State.PGStore != nil {
-		return s.State.PGStore.ListIncidentSwarmChildren(ctx, sess, sess.ProviderID, tenant, masterID)
-	}
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	if owner, has := s.State.swarmMasters[masterID]; has && owner != tenant {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("swarm master not found"))
-	}
-	var out []*v1.SwarmChildSummary
-	for _, child := range s.State.swarmChildren[masterID] {
-		if s.State.CanAccessTenantLocked(caller, child.ChildTenantId) {
-			out = append(out, proto.Clone(child).(*v1.SwarmChildSummary))
-		}
-	}
-	return out, nil
-}
-
 func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPrincipal, sess postgres.SessionContext, master *v1.WorkItem, msg *v1.BroadcastSwarmUpdateRequest, target *v1.SwarmChildOutcome, key string) (bool, error) {
 	tenant, ticket := target.ChildTenantId, target.ChildWorkItemId
 	entry := &v1.TimelineEntry{
@@ -135,14 +120,15 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 		AuthorPseudonymId: caller.SubjectID, AuthorKind: "human", CreatedAt: timestamppb.Now(),
 	}
 	if s.State.PGStore == nil {
-		updated, err := s.applyMemoryBroadcast(ctx, master.Id, msg, entry)
+		updated, err := s.applyMemoryBroadcast(ctx, caller, master.Id, target.MembershipId, msg, entry)
 		if err == nil && updated && msg.ResolveAllChildren {
 			err = s.autoResolveOnCallForTarget(ctx, caller, tenant, ticket, "", "swarm_resolved")
 		}
 		return updated, err
 	}
 
-	enabled, err := s.State.PGStore.SwarmChildEnabled(ctx, sess, master.TenantId, master.Id, tenant, ticket)
+	pair := postgres.SwarmTickets{MasterTenantID: master.TenantId, MasterID: master.Id, ChildTenantID: tenant, ChildID: ticket}
+	enabled, err := s.State.PGStore.SwarmChildEnabled(ctx, sess, pair, target.MembershipId)
 	if err != nil || !enabled {
 		return false, err
 	}
@@ -158,7 +144,7 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 		return false, err
 	}
 	version := child.Version
-	if err := s.prepareSwarmResolution(ctx, child, entry); err != nil {
+	if applied, err := s.prepareSwarmResolution(ctx, sess, caller, child, entry); err != nil || !applied {
 		return false, err
 	}
 	_, _, _, err = s.State.PGStore.UpdateWorkItemCAS(ctx, sess, postgres.UpdateWorkItemCASInput{
@@ -169,11 +155,11 @@ func (s *ControlPlaneServer) applyBroadcast(ctx context.Context, caller CallerPr
 	return err == nil, err
 }
 
-func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, masterID string, msg *v1.BroadcastSwarmUpdateRequest, entry *v1.TimelineEntry) (bool, error) {
+func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, caller CallerPrincipal, masterID, membershipID string, msg *v1.BroadcastSwarmUpdateRequest, entry *v1.TimelineEntry) (bool, error) {
 	s.State.mu.Lock()
 	defer s.State.mu.Unlock()
 	for _, link := range s.State.swarmChildren[masterID] {
-		if link.ChildWorkItemId != entry.WorkItemId || link.ChildTenantId != entry.TenantId || !link.PropagateSanitizedUpdates {
+		if link.MembershipId != membershipID || link.ChildWorkItemId != entry.WorkItemId || link.ChildTenantId != entry.TenantId || !link.PropagateSanitizedUpdates {
 			continue
 		}
 		child := s.State.workItems[link.ChildWorkItemId]
@@ -187,10 +173,9 @@ func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, masterID 
 			}
 		}
 		if msg.ResolveAllChildren {
-			if err := s.prepareSwarmResolution(ctx, child, entry); err != nil {
+			if applied, err := s.prepareSwarmResolution(ctx, postgres.SessionContext{}, caller, child, entry); err != nil || !applied {
 				return false, err
 			}
-			link.LifecycleState = child.LifecycleState
 			s.State.emitDeltaLocked(child.TenantId, v1.SyncCollection_SYNC_COLLECTION_WORK_ITEMS, child.Id, child.Version, v1.DeltaKind_DELTA_KIND_UPSERT, child)
 		}
 		entry.BodyTokenizedMd = s.State.tokenizeTextLocked(child.TenantId, msg.SanitizedPublicMessageMd)
@@ -200,24 +185,24 @@ func (s *ControlPlaneServer) applyMemoryBroadcast(ctx context.Context, masterID 
 	return false, nil
 }
 
-func (s *ControlPlaneServer) prepareSwarmResolution(ctx context.Context, child *v1.WorkItem, entry *v1.TimelineEntry) error {
-	if child.Kind == v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER {
-		return connect.NewError(connect.CodeFailedPrecondition, errors.New("service orders cannot be resolved by a swarm"))
+func (s *ControlPlaneServer) prepareSwarmResolution(ctx context.Context, sess postgres.SessionContext, caller CallerPrincipal, child *v1.WorkItem, entry *v1.TimelineEntry) (bool, error) {
+	if sla.IsTerminal(child.LifecycleState) {
+		return false, nil
 	}
-	target, err := canonicalizeTargetLifecycleState(child.Kind, "RESOLVED")
+	target, err := s.guardTransition(ctx, sess, caller, child, &v1.TransitionWorkItemRequest{TargetLifecycleState: "RESOLVED"})
 	if err != nil {
-		return err
+		return false, err
 	}
 	entry.StatusChangeReason = "Resolved via Major Incident Swarm broadcast"
 	if s.State.PGStore == nil {
 		schedule, err := s.State.workItemSLA(ctx, postgres.SessionContext{}, child)
 		if err != nil {
-			return err
+			return false, err
 		}
 		entry.FromLifecycleState = applyWorkItemStateTransitionTimers(child, target, entry.StatusChangeReason, nil, entry.CreatedAt, schedule)
 	} else {
 		entry.FromLifecycleState = setWorkItemState(child, target, entry.StatusChangeReason, nil, entry.CreatedAt)
 	}
 	entry.ToLifecycleState = child.LifecycleState
-	return nil
+	return true, nil
 }

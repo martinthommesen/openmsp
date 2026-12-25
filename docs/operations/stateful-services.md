@@ -78,6 +78,25 @@ Deploy the API, regenerated clients and web app together. `AppendTimelineEntry` 
 
 `ListTimelineEntries` returns the newest visible records first. Request up to 500 entries at a time. The default is 100. Supply `include_total_count` on the first request if a count is needed. Pass the returned `next_page_token` unchanged with the same ticket and tenant to fetch earlier entries. Omit `offset` with a token. Discard saved page tokens when deploying. The timestamp and entry ID define the order. A new reply at the top does not shift the next page.
 
+### Related tickets and major incident swarms
+
+Use `LinkWorkItems` for two different tickets in one tenant. Supply the source, relationship and target in that order. `A blocks B` makes A the blocker. `A caused_by B` makes B the cause. The other kinds are `mitigated_by`, `duplicate_of` and `known_error_for`. `ListWorkItemLinks` returns incoming and outgoing links with their original direction and display keys. Both tickets must be visible to the operator. A duplicate with a new command key returns `ALREADY_EXISTS`. Refresh before removing a link. `UnlinkWorkItems` takes the tenant and the specific `link_id` returned by the list. A removal cannot delete a replacement link between the same tickets. Neither operation changes the tickets themselves.
+
+Only MSP operators with access to both tenants can manage a major incident swarm. The service uses its configured provider. Supply the master and child tenant IDs and ticket IDs. `AttachToMajorIncidentSwarm` creates a membership when `expected_membership_id` is empty. For a change to `propagate_sanitized_updates`, pass the current ID from `ListSwarmChildren`. Every accepted edit issues a new ID. `DetachFromMajorIncidentSwarm` requires the reviewed `membership_id`. On `ABORTED`, reload the child list and check consent again.
+
+Use a fresh `idempotency_key` for every link and membership change. Retry a lost response with the original key and unchanged request. A replay returns the original receipt even if the relationship has since changed.
+
+Before migration 048, pause link and swarm writers and finish interrupted broadcasts. Review any self-links under the database operator role. The migration stops if either query returns rows. Preserve the evidence and correct the endpoints or explicitly retire the invalid relationships before retrying.
+
+```sql
+SELECT tenant_id, source_work_item_id, link_kind
+FROM public.work_item_links WHERE source_work_item_id = target_work_item_id;
+SELECT provider_id, master_tenant_id, master_work_item_id
+FROM public.cross_tenant_incident_swarms WHERE master_work_item_id = child_work_item_id;
+```
+
+Migration 048 assigns IDs to existing links and memberships. Allow for table rewrites and index creation. Redeploy the API and clients together, discard outstanding drafts and refresh both lists before resuming writes. Earlier receipts lack relationship IDs. Reconcile unfinished broadcasts against the child timelines before sending another message.
+
 ### Blueprint routing in demo installations
 
 The namespace starter routes production orders to `platform-k8s` and other environments to `sre-payments`. Both teams are seeded for FjordBank on a fresh demo install. The bootstrap skips demo data when tickets already exist. On an existing demo, use **On-Call → Teams** to create any missing team in the target tenant or publish a routing override for that tenant. The same slug in another tenant does not satisfy the route. Configure a local test receiver before exercising paging.
@@ -170,7 +189,7 @@ Drain writers before migration 014. Verify that each previously committed comman
 
 Use a fresh idempotency key for each new command. After a timeout or a response saying delivery is pending, retry the identical request with the same actor, tenant and key. Completed receipts are valid for 72 hours. A receipt with outstanding delivery stays reserved. Commands without a key still commit their database writes together but cannot replay a lost response.
 
-`BroadcastSwarmUpdate` requires an `idempotency_key`. The first call fixes the list of recipients. Each child ticket commits independently. A partial result returns `ABORTED` with a `BroadcastSwarmUpdateResponse` error detail containing the operation ID and each child's outcome. Retry the same request within 72 hours of the first attempt to resume unfinished children. Completed comments and resolutions count once. Detached or opted-out children are marked skipped and excluded from the updated count. Children that join later require a new broadcast.
+`BroadcastSwarmUpdate` requires an `idempotency_key` and a nonempty sanitized public message. Review the text for all receiving tenants. The first call fixes the list of consenting memberships. Each child ticket commits independently. A partial result returns `ABORTED` with a `BroadcastSwarmUpdateResponse` error detail containing the operation ID and each child's outcome. Retry the same request within 72 hours of the first attempt to resume unfinished children. Completed comments and resolutions count once. Pending recipients whose membership has changed, including a child that opted out and back in or rejoined, are skipped and excluded from the updated count. Children that join later require a new broadcast. With `resolve_all_children`, terminal tickets are skipped. Service orders and tickets whose pinned blueprint rules forbid resolution remain unchanged and report a child failure.
 
 The control plane retries committed authorization changes, object deletions and tenant offboarding for the tenants of its configured provider. Recovery covers inactive tenants so offboarding can finish. Other providers’ deliveries stay queued for their own workers. Inspect backlog age under the database operator role without dumping payloads.
 

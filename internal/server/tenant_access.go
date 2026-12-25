@@ -502,10 +502,24 @@ type tenantScope struct {
 }
 
 func (s *State) adminCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
+	return s.commandScope(ctx, h, tenant, key, PermManageTenantAdmin)
+}
+
+func (s *State) operatorCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
+	return s.commandScope(ctx, h, tenant, key, PermManageWorkItemOps)
+}
+
+// PostgreSQL seals the audit within the command transaction. Memory callers
+// hold the state lock and apply their change only after the audit succeeds.
+func (s *State) commandAudit(ctx context.Context, scope tenantScope, action, uri string, payload map[string]any) (*v1.AuditSeal, error) {
+	return s.AppendAuditContext(ctx, scope.session, scope.tenant, scope.caller, action, uri, payload)
+}
+
+func (s *State) commandScope(ctx context.Context, h http.Header, tenant, key string, permission Permission) (tenantScope, error) {
 	if strings.TrimSpace(key) == "" {
 		return tenantScope{}, connect.NewError(connect.CodeInvalidArgument, errors.New("an idempotency key is required"))
 	}
-	return s.tenantScope(ctx, h, tenant, PermManageTenantAdmin, true)
+	return s.tenantScope(ctx, h, tenant, permission, true)
 }
 
 func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, permission Permission, write bool) (tenantScope, error) {

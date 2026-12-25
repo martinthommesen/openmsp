@@ -1376,11 +1376,11 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 		t.Fatalf("B33 TriggerIncidentPage: %v", err)
 	}
 	st.mu.Lock()
-	st.swarmMasters[masterWI.Msg.WorkItem.Id] = id.DemoTenantFjordBankID
 	st.swarmChildren[masterWI.Msg.WorkItem.Id] = []*v1.SwarmChildSummary{
 		{
 			ChildTenantId:             id.DemoTenantFjordBankID,
 			ChildWorkItemId:           orphanChildID,
+			MembershipId:              id.NewV7(),
 			PropagateSanitizedUpdates: true,
 		},
 	}

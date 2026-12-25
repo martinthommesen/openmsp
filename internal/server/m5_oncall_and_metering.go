@@ -207,7 +207,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 
 func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.onCallCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.operatorCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +330,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 }
 
 func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *connect.Request[v1.AcknowledgeIncidentPageRequest]) (*connect.Response[v1.AcknowledgeIncidentPageResponse], error) {
-	scope, err := s.State.onCallCommandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey)
+	scope, err := s.State.operatorCommandScope(ctx, req.Header(), req.Msg.TenantId, req.Msg.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}

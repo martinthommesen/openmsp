@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 )
 
@@ -21,7 +22,7 @@ func commandClient(t *testing.T, pg bool) tenantClient {
 	actor := id.DemoActorAstridID
 	if pg {
 		st, sess, auth := postgresCommandState(t)
-		st.Config, st.TokenAuth = mem.Config, mem.TokenAuth
+		st.Config, st.TokenAuth, st.CEL = mem.Config, mem.TokenAuth, mem.CEL
 		tenant, actor = sess.WriteTenantID, auth.SubjectID
 		cp = NewControlPlaneServer(st)
 	}
@@ -59,4 +60,20 @@ func singleCommit[T any](t *testing.T, writers int, conflict connect.Code, send 
 		t.Fatalf("no writer committed: %v", errs)
 	}
 	return winner
+}
+
+func forEachCommandStore(t *testing.T, run func(*testing.T, tenantClient)) {
+	t.Helper()
+	for _, name := range []string{"memory", "postgres"} {
+		t.Run(name, func(t *testing.T) { run(t, commandClient(t, name == "postgres")) })
+	}
+}
+
+func (c tenantClient) ticket(t *testing.T, title string, vis v1.VisibilityTier) *v1.WorkItem {
+	t.Helper()
+	res, err := c.cp.CreateWorkItem(t.Context(), v101AuthReq(&v1.CreateWorkItemRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), Title: title, Visibility: vis, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Priority: 3}, c.token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.Msg.WorkItem
 }

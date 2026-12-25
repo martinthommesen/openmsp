@@ -805,6 +805,7 @@ func hydrateTimersTx(ctx context.Context, tx pgx.Tx, ids []string, byID map[stri
 }
 
 func (s *Store) GetWorkItem(ctx context.Context, sess SessionContext, tenantID, idOrDisplayKey string) (*v1.WorkItem, error) {
+	idOrDisplayKey = strings.TrimSpace(idOrDisplayKey)
 	var out *v1.WorkItem
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var row pgx.Row
@@ -826,138 +827,6 @@ func (s *Store) GetWorkItem(ctx context.Context, sess SessionContext, tenantID, 
 		}
 		out = wi
 		return nil
-	})
-	return out, err
-}
-
-func (s *Store) UpsertWorkItemLink(ctx context.Context, sess SessionContext, tenantID string, link *v1.WorkItemLink) (*v1.WorkItemLink, error) {
-	kind := strings.ToLower(strings.TrimSpace(link.LinkKind))
-	switch kind {
-	case "caused_by", "mitigated_by", "duplicate_of", "known_error_for", "blocks":
-	default:
-		kind = "caused_by"
-	}
-	var createdAt time.Time
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-			INSERT INTO public.work_item_links (tenant_id, source_work_item_id, link_kind, target_work_item_id)
-			VALUES ($1::UUID, $2::UUID, $3, $4::UUID)
-			ON CONFLICT (tenant_id, source_work_item_id, link_kind, target_work_item_id) DO UPDATE
-			   SET link_kind = EXCLUDED.link_kind
-			RETURNING created_at
-		`, tenantID, link.SourceWorkItemId, kind, link.TargetWorkItemId).Scan(&createdAt)
-	})
-	if err != nil {
-		return nil, err
-	}
-	link.LinkKind = kind
-	link.CreatedAt = timestamppb.New(createdAt)
-	return link, nil
-}
-
-func (s *Store) DeleteWorkItemLink(ctx context.Context, sess SessionContext, tenantID, srcID, kind, dstID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			DELETE FROM public.work_item_links
-			 WHERE tenant_id = $1::UUID AND source_work_item_id = $2::UUID AND link_kind = $3 AND target_work_item_id = $4::UUID
-		`, tenantID, srcID, strings.ToLower(strings.TrimSpace(kind)), dstID)
-		return err
-	})
-}
-
-func (s *Store) ListWorkItemLinks(ctx context.Context, sess SessionContext, tenantID, workItemID string) ([]*v1.WorkItemLink, error) {
-	var out []*v1.WorkItemLink
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT source_work_item_id::TEXT, link_kind, target_work_item_id::TEXT, created_at
-			  FROM public.work_item_links
-			 WHERE tenant_id = $1::UUID AND (source_work_item_id = $2::UUID OR target_work_item_id = $2::UUID)
-			 ORDER BY created_at ASC
-		`, tenantID, workItemID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var l v1.WorkItemLink
-			var createdAt time.Time
-			if err := rows.Scan(&l.SourceWorkItemId, &l.LinkKind, &l.TargetWorkItemId, &createdAt); err != nil {
-				return err
-			}
-			l.CreatedAt = timestamppb.New(createdAt)
-			out = append(out, &l)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
-func (s *Store) AttachToIncidentSwarm(ctx context.Context, sess SessionContext, providerID, masterTenantID, masterWorkItemID, childTenantID, childWorkItemID string, propagate bool) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO public.cross_tenant_incident_swarms (
-				provider_id, master_tenant_id, master_work_item_id, child_tenant_id, child_work_item_id, propagate_sanitized_updates
-			) VALUES ($1::UUID, $2::UUID, $3::UUID, $4::UUID, $5::UUID, $6)
-			ON CONFLICT (master_work_item_id, child_work_item_id) DO UPDATE
-			   SET propagate_sanitized_updates = EXCLUDED.propagate_sanitized_updates
-		`, providerID, masterTenantID, masterWorkItemID, childTenantID, childWorkItemID, propagate)
-		return err
-	})
-}
-
-func (s *Store) DetachFromIncidentSwarm(ctx context.Context, sess SessionContext, providerID, masterWorkItemID, childWorkItemID string) error {
-	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			DELETE FROM public.cross_tenant_incident_swarms
-			 WHERE provider_id = $1::UUID AND master_work_item_id = $2::UUID AND child_work_item_id = $3::UUID
-		`, providerID, masterWorkItemID, childWorkItemID)
-		return err
-	})
-}
-
-// SwarmChildEnabled holds the membership through the child command so a
-// concurrent detach or opt-out cannot commit between the check and write.
-func (s *Store) SwarmChildEnabled(ctx context.Context, sess SessionContext, masterTenant, masterID, tenant, ticket string) (bool, error) {
-	var enabled bool
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		return tx.QueryRow(ctx, `
-            SELECT propagate_sanitized_updates FROM public.cross_tenant_incident_swarms
-             WHERE provider_id=$1 AND master_tenant_id=$2 AND master_work_item_id=$3
-               AND child_tenant_id=$4 AND child_work_item_id=$5 FOR SHARE
-        `, sess.ProviderID, masterTenant, masterID, tenant, ticket).Scan(&enabled)
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	return enabled, err
-}
-
-func (s *Store) ListIncidentSwarmChildren(ctx context.Context, sess SessionContext, providerID, masterTenantID, masterWorkItemID string) ([]*v1.SwarmChildSummary, error) {
-	var out []*v1.SwarmChildSummary
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT s.child_tenant_id::TEXT, s.child_work_item_id::TEXT, w.display_key, w.lifecycle_state, s.propagate_sanitized_updates
-			  FROM public.cross_tenant_incident_swarms s
-			  JOIN public.work_items w ON w.tenant_id = s.child_tenant_id AND w.id = s.child_work_item_id
-			 WHERE s.provider_id = $1::UUID
-			   AND s.master_tenant_id = $2::UUID
-			   AND s.master_work_item_id = $3::UUID
-			 ORDER BY s.created_at ASC, s.child_work_item_id
-		`, providerID, masterTenantID, masterWorkItemID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var c v1.SwarmChildSummary
-			var sqlState string
-			if err := rows.Scan(&c.ChildTenantId, &c.ChildWorkItemId, &c.ChildDisplayKey, &sqlState, &c.PropagateSanitizedUpdates); err != nil {
-				return err
-			}
-			c.LifecycleState = FromSQLLifecycleState(sqlState)
-			out = append(out, &c)
-		}
-		return rows.Err()
 	})
 	return out, err
 }

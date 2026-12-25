@@ -144,6 +144,10 @@ message WorkItemLink {
   string link_kind = 2;
   string target_work_item_id = 3;
   google.protobuf.Timestamp created_at = 4;
+  // A re-created link has a new ID even when both endpoints and kind match.
+  string id = 5;
+  string source_display_key = 6;
+  string target_display_key = 7;
 }
 
 enum AttachmentUploadStatus {
@@ -620,6 +624,7 @@ message LinkWorkItemsRequest {
   string idempotency_key = 1;
   string tenant_id = 2;
   string source_work_item_id = 3;
+  // caused_by, mitigated_by, duplicate_of, known_error_for or blocks.
   string link_kind = 4;
   string target_work_item_id = 5;
 }
@@ -631,9 +636,10 @@ message LinkWorkItemsResponse {
 
 message UnlinkWorkItemsRequest {
   string tenant_id = 1;
-  string source_work_item_id = 2;
-  string link_kind = 3;
-  string target_work_item_id = 4;
+  reserved 2, 3, 4;
+  reserved "source_work_item_id", "link_kind", "target_work_item_id";
+  string link_id = 5;
+  string idempotency_key = 6;
 }
 
 message UnlinkWorkItemsResponse {
@@ -655,28 +661,36 @@ message SwarmChildSummary {
   string child_display_key = 3;
   string lifecycle_state = 4;
   bool propagate_sanitized_updates = 5;
+  string membership_id = 6;
 }
 
 message AttachToMajorIncidentSwarmRequest {
   string idempotency_key = 1;
-  string provider_id = 2;
+  reserved 2;
+  reserved "provider_id";
   string master_tenant_id = 3;
   string master_work_item_id = 4;
   string child_tenant_id = 5;
   string child_work_item_id = 6;
   bool propagate_sanitized_updates = 7;
+  // Leave empty for a new child. Supply the current ID to change consent.
+  string expected_membership_id = 8;
 }
 
 message AttachToMajorIncidentSwarmResponse {
   AuditSeal audit_seal = 1;
+  string membership_id = 2;
 }
 
 message DetachFromMajorIncidentSwarmRequest {
-  string provider_id = 1;
+  reserved 1;
+  reserved "provider_id";
   string master_tenant_id = 2;
   string master_work_item_id = 3;
   string child_tenant_id = 4;
   string child_work_item_id = 5;
+  string membership_id = 6;
+  string idempotency_key = 7;
 }
 
 message DetachFromMajorIncidentSwarmResponse {
@@ -684,7 +698,8 @@ message DetachFromMajorIncidentSwarmResponse {
 }
 
 message ListSwarmChildrenRequest {
-  string provider_id = 1;
+  reserved 1;
+  reserved "provider_id";
   string master_tenant_id = 2;
   string master_work_item_id = 3;
   PageRequest page = 4;
@@ -698,7 +713,8 @@ message ListSwarmChildrenResponse {
 message BroadcastSwarmUpdateRequest {
   // Required. Reuse the same key and body to resume a partial broadcast.
   string idempotency_key = 1;
-  string provider_id = 2;
+  reserved 2;
+  reserved "provider_id";
   string master_tenant_id = 3;
   string master_work_item_id = 4;
   string sanitized_public_message_md = 5;
@@ -717,6 +733,7 @@ message SwarmChildOutcome {
   string child_work_item_id = 2;
   SwarmChildStatus status = 3;
   string error_code = 4;
+  string membership_id = 5;
 }
 
 // Also included as an error detail on ABORTED when one or more children failed.

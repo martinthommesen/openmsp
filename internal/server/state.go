@@ -290,11 +290,6 @@ type blastChargeRecord struct {
 	Units     int
 }
 
-type workItemLinkRecord struct {
-	TenantID string
-	Link     *v1.WorkItemLink
-}
-
 // Explicit server-side MCP Tool Registry (replaces vulnerable substring classification).
 // Any unregistered tool fails closed to `"destructive"`.
 var registeredMCPToolClasses = map[string]string{
@@ -381,32 +376,32 @@ type State struct {
 
 	AllowLoopbackWebhooksForTest bool
 
-	provider                *v1.Provider
-	tenants                 map[string]*v1.Tenant
-	subUnits                map[string][]*v1.SubUnit
-	teams                   map[string][]*v1.Team
-	partyRoles              map[string][]*v1.PartyRole
-	subjects                map[string]map[string]*subjectVaultEntry // tenantID -> pseudonymID -> entry
-	jitGrants               map[string]*jitElevationGrant            // "tenantID|subjectID" -> grant
-	blueprints              map[string]*v1.Blueprint
-	overrides               map[string]*v1.TenantBlueprintOverride // "tenantID|key|major"
-	calendars               map[string][]*v1.BusinessCalendar
-	slaPolicies             map[string][]*v1.SlaPolicy
-	maintWindows            map[string][]*v1.MaintenanceWindow
-	knowledge               map[string]*v1.KnowledgeEntry
-	knowledgeEmbeddings     map[string][]float32
-	alarms                  map[string]*v1.Alarm
-	alarmDedup              map[string]string // "tenantID|dedupFingerprint" -> alarmID
-	workItems               map[string]*v1.WorkItem
-	openingPriorities       map[string]int32
-	workItemPins            map[string]blueprint.Pins
-	serviceOrders           map[string]*serviceorder.Input
-	orderJournals           map[string]serviceorder.Journal
-	timelines               map[string][]*v1.TimelineEntry // workItemID -> entries
-	attachments             map[string]*v1.Attachment
-	retiredAttachments      map[string]time.Time
-	links                   map[string][]*workItemLinkRecord   // sourceWorkItemID -> tenant-scoped links
-	swarmMasters            map[string]string                  // masterWorkItemID -> masterTenantID
+	provider            *v1.Provider
+	tenants             map[string]*v1.Tenant
+	subUnits            map[string][]*v1.SubUnit
+	teams               map[string][]*v1.Team
+	partyRoles          map[string][]*v1.PartyRole
+	subjects            map[string]map[string]*subjectVaultEntry // tenantID -> pseudonymID -> entry
+	jitGrants           map[string]*jitElevationGrant            // "tenantID|subjectID" -> grant
+	blueprints          map[string]*v1.Blueprint
+	overrides           map[string]*v1.TenantBlueprintOverride // "tenantID|key|major"
+	calendars           map[string][]*v1.BusinessCalendar
+	slaPolicies         map[string][]*v1.SlaPolicy
+	maintWindows        map[string][]*v1.MaintenanceWindow
+	knowledge           map[string]*v1.KnowledgeEntry
+	knowledgeEmbeddings map[string][]float32
+	alarms              map[string]*v1.Alarm
+	alarmDedup          map[string]string // "tenantID|dedupFingerprint" -> alarmID
+	workItems           map[string]*v1.WorkItem
+	openingPriorities   map[string]int32
+	workItemPins        map[string]blueprint.Pins
+	serviceOrders       map[string]*serviceorder.Input
+	orderJournals       map[string]serviceorder.Journal
+	timelines           map[string][]*v1.TimelineEntry // workItemID -> entries
+	attachments         map[string]*v1.Attachment
+	retiredAttachments  map[string]time.Time
+	links               map[string][]*v1.WorkItemLink // tenantID -> directed ticket links
+
 	swarmChildren           map[string][]*v1.SwarmChildSummary // masterWorkItemID -> children
 	agentExecs              map[string]*v1.AgentExecution
 	providerOperations      map[string]execution.ProviderOperation
@@ -866,55 +861,55 @@ func NewStateWithConfig(ctx context.Context, cfg StateConfig) (*State, error) {
 	}
 
 	s := &State{
-		Config:                  cfg,
-		Drivers:                 drvCfg,
-		instanceID:              holderID,
-		storeEpochID:            id.DeterministicV5("epoch:openmsp-v03-primary"),
-		browserCacheNonces:      make(map[string]browserCacheNonceEntry),
-		idempotencyLedger:       make(map[idempotencyKeyComposite]*memIdempotencyEntry),
-		emailPepper:             pepper,
-		KMS:                     kmsProvider,
-		Authz:                   authzEngine,
-		PGStore:                 pgStore,
-		StreamBus:               streamBus,
-		WALRelay:                walRelay,
-		Neo4j:                   neo4jRouter,
-		Temporal:                temporalBridge,
-		Embedder:                embedder,
-		ObjectStore:             objStore,
-		MemObjectStore:          memObjStore,
-		AuditLedger:             audit.NewLedger(hmacKey),
-		Graph:                   graph.NewEngine(id.DemoTenantSharedInfraID),
-		OPA:                     opaEngine,
-		CEL:                     celEval,
-		EdgeSealer:              edgeSealer,
-		Capabilities:            capAuth,
-		TokenAuth:               tokenAuth,
-		SpiffeDev:               spiffeDev,
-		tenants:                 make(map[string]*v1.Tenant),
-		subUnits:                make(map[string][]*v1.SubUnit),
-		teams:                   make(map[string][]*v1.Team),
-		partyRoles:              make(map[string][]*v1.PartyRole),
-		subjects:                make(map[string]map[string]*subjectVaultEntry),
-		jitGrants:               make(map[string]*jitElevationGrant),
-		blueprints:              make(map[string]*v1.Blueprint),
-		overrides:               make(map[string]*v1.TenantBlueprintOverride),
-		calendars:               make(map[string][]*v1.BusinessCalendar),
-		slaPolicies:             make(map[string][]*v1.SlaPolicy),
-		maintWindows:            make(map[string][]*v1.MaintenanceWindow),
-		knowledge:               make(map[string]*v1.KnowledgeEntry),
-		knowledgeEmbeddings:     make(map[string][]float32),
-		alarms:                  make(map[string]*v1.Alarm),
-		alarmDedup:              make(map[string]string),
-		workItems:               make(map[string]*v1.WorkItem),
-		workItemPins:            make(map[string]blueprint.Pins),
-		serviceOrders:           make(map[string]*serviceorder.Input),
-		orderJournals:           make(map[string]serviceorder.Journal),
-		timelines:               make(map[string][]*v1.TimelineEntry),
-		attachments:             make(map[string]*v1.Attachment),
-		retiredAttachments:      make(map[string]time.Time),
-		links:                   make(map[string][]*workItemLinkRecord),
-		swarmMasters:            make(map[string]string),
+		Config:              cfg,
+		Drivers:             drvCfg,
+		instanceID:          holderID,
+		storeEpochID:        id.DeterministicV5("epoch:openmsp-v03-primary"),
+		browserCacheNonces:  make(map[string]browserCacheNonceEntry),
+		idempotencyLedger:   make(map[idempotencyKeyComposite]*memIdempotencyEntry),
+		emailPepper:         pepper,
+		KMS:                 kmsProvider,
+		Authz:               authzEngine,
+		PGStore:             pgStore,
+		StreamBus:           streamBus,
+		WALRelay:            walRelay,
+		Neo4j:               neo4jRouter,
+		Temporal:            temporalBridge,
+		Embedder:            embedder,
+		ObjectStore:         objStore,
+		MemObjectStore:      memObjStore,
+		AuditLedger:         audit.NewLedger(hmacKey),
+		Graph:               graph.NewEngine(id.DemoTenantSharedInfraID),
+		OPA:                 opaEngine,
+		CEL:                 celEval,
+		EdgeSealer:          edgeSealer,
+		Capabilities:        capAuth,
+		TokenAuth:           tokenAuth,
+		SpiffeDev:           spiffeDev,
+		tenants:             make(map[string]*v1.Tenant),
+		subUnits:            make(map[string][]*v1.SubUnit),
+		teams:               make(map[string][]*v1.Team),
+		partyRoles:          make(map[string][]*v1.PartyRole),
+		subjects:            make(map[string]map[string]*subjectVaultEntry),
+		jitGrants:           make(map[string]*jitElevationGrant),
+		blueprints:          make(map[string]*v1.Blueprint),
+		overrides:           make(map[string]*v1.TenantBlueprintOverride),
+		calendars:           make(map[string][]*v1.BusinessCalendar),
+		slaPolicies:         make(map[string][]*v1.SlaPolicy),
+		maintWindows:        make(map[string][]*v1.MaintenanceWindow),
+		knowledge:           make(map[string]*v1.KnowledgeEntry),
+		knowledgeEmbeddings: make(map[string][]float32),
+		alarms:              make(map[string]*v1.Alarm),
+		alarmDedup:          make(map[string]string),
+		workItems:           make(map[string]*v1.WorkItem),
+		workItemPins:        make(map[string]blueprint.Pins),
+		serviceOrders:       make(map[string]*serviceorder.Input),
+		orderJournals:       make(map[string]serviceorder.Journal),
+		timelines:           make(map[string][]*v1.TimelineEntry),
+		attachments:         make(map[string]*v1.Attachment),
+		retiredAttachments:  make(map[string]time.Time),
+		links:               make(map[string][]*v1.WorkItemLink),
+
 		swarmChildren:           make(map[string][]*v1.SwarmChildSummary),
 		agentExecs:              make(map[string]*v1.AgentExecution),
 		providerOperations:      make(map[string]execution.ProviderOperation),

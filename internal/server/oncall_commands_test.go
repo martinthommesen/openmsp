@@ -309,7 +309,7 @@ func TestLateAcknowledgementDoesNotReopenExhaustedPage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			scope, err := c.cp.State.onCallCommandScope(ctx, req.Header(), c.tenant, id.NewV7())
+			scope, err := c.cp.State.operatorCommandScope(ctx, req.Header(), c.tenant, id.NewV7())
 			if err != nil {
 				t.Fatal(err)
 			}

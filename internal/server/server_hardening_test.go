@@ -893,6 +893,7 @@ func TestServerHardening_VerifierFollowups_B01_W30_B33_K05(t *testing.T) {
 		t.Fatalf("CreateWorkItem order child: %v", err)
 	}
 	if _, err := opsClient.AttachToMajorIncidentSwarm(ctx, authReq(&v1.AttachToMajorIncidentSwarmRequest{
+		IdempotencyKey:            "attach-order",
 		MasterTenantId:            id.DemoTenantOsloLogisticsID,
 		MasterWorkItemId:          masterWI.Msg.WorkItem.Id,
 		ChildTenantId:             id.DemoTenantOsloLogisticsID,

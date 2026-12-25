@@ -194,3 +194,36 @@ func TestTeamMigrationRejectsAmbiguousRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestRelationshipMigrationPreservesDistinctPairs(t *testing.T) {
+	ctx := t.Context()
+	conn := migrationTestConn(t)
+	defer conn.Close(ctx)
+	upgrade := tempTableUpgrade(t, schemas.PostgresTicketRelationships)
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE work_item_links(tenant_id int,source_work_item_id int,target_work_item_id int);
+    CREATE TEMP TABLE cross_tenant_incident_swarms(master_work_item_id int,child_work_item_id int);
+    INSERT INTO pg_temp.work_item_links VALUES(1,1,1),(1,2,3),(1,3,2);
+    INSERT INTO pg_temp.cross_tenant_incident_swarms VALUES(4,4),(4,5),(4,6);`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err == nil || !strings.Contains(err.Error(), "different_link_endpoints") {
+		t.Fatalf("self link: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM pg_temp.work_item_links WHERE source_work_item_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err == nil || !strings.Contains(err.Error(), "distinct_swarm_tickets") {
+		t.Fatalf("self membership: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM pg_temp.cross_tenant_incident_swarms WHERE child_work_item_id=4`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	var links, members int
+	err := conn.QueryRow(ctx, `SELECT count(DISTINCT id),(SELECT count(DISTINCT membership_id) FROM pg_temp.cross_tenant_incident_swarms) FROM pg_temp.work_item_links`).Scan(&links, &members)
+	if err != nil || links != 2 || members != 2 {
+		t.Fatalf("backfill: %d, %d: %v", links, members, err)
+	}
+}
