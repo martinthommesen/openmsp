@@ -596,21 +596,25 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	// 5. Live Temporal `onCallEscalationWorkflow` Durable Timer -> Step 2 Advance
 	//    Over `:8443` SPIFFE mTLS -> Signal `openmsp.oncall.ack` Completion!
 	// =========================================================================
-	var (
-		pagerMu    sync.Mutex
-		pagedSteps []float64
-	)
+	type delivery struct {
+		Page      string `json:"page_id"`
+		Step      int32  `json:"current_step"`
+		Responder string `json:"current_responder_pseudonym_id"`
+	}
+	var pagerMu sync.Mutex
+	delivered := make(map[delivery]bool)
 	pagerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		var ce struct {
-			Data map[string]any `json:"data"`
+		var event struct {
+			Data delivery `json:"data"`
 		}
-		_ = json.Unmarshal(raw, &ce)
-		if stepVal, ok := ce.Data["current_step"].(float64); ok {
-			pagerMu.Lock()
-			pagedSteps = append(pagedSteps, stepVal)
-			pagerMu.Unlock()
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Errorf("invalid page notification: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
+		pagerMu.Lock()
+		delivered[event.Data] = true
+		pagerMu.Unlock()
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer pagerSrv.Close()
@@ -655,7 +659,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("UpsertOnCallSchedule: %v", err)
 	}
 
-	// Step 1 paged synchronously at t=0 (`DelaySeconds: 0`), Step 2 waits 2s (`K28`) before advancing!
+	// Start the two-second timer only after the first delivery.
 	polRes, err := opsClient.UpsertEscalationPolicy(ctx, connect.NewRequest(&v1.UpsertEscalationPolicyRequest{
 		IdempotencyKey: id.NewV7(),
 		TenantId:       id.DemoTenantFjordBankID,
@@ -684,8 +688,9 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 	pageID := trigRes.Msg.Page.Id
 
-	// Wait for Temporal V8 workflow timer to fire after 2s and advance `current_step` to 2 in PostgreSQL 17!
-	waitReady("Temporal onCallEscalationWorkflow Step 2 advancement", 20*time.Second, func() error {
+	// PostgreSQL commits the new step before the webhook attempt. Wait for
+	// both receipts, so two deliveries of the same step cannot pass the test.
+	waitReady("Temporal escalation and delivery to both responders", 20*time.Second, func() error {
 		listed, lErr := opsClient.ListIncidentPages(ctx, connect.NewRequest(&v1.ListIncidentPagesRequest{
 			TenantId: id.DemoTenantFjordBankID,
 		}))
@@ -694,21 +699,21 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		}
 		for _, p := range listed.Msg.Pages {
 			if p.Id == pageID {
-				if p.CurrentStep >= 2 && p.CurrentResponderPseudonymId == id.DemoActorErikID {
-					return nil
+				if p.CurrentStep != 2 || p.CurrentResponderPseudonymId != id.DemoActorErikID || p.DeliveryStatus != "DELIVERED" {
+					return fmt.Errorf("page at step=%d responder=%s delivery=%s", p.CurrentStep, p.CurrentResponderPseudonymId, p.DeliveryStatus)
 				}
-				return fmt.Errorf("page at step=%d responder=%s (awaiting step 2 Erik)", p.CurrentStep, p.CurrentResponderPseudonymId)
+				pagerMu.Lock()
+				defer pagerMu.Unlock()
+				for _, expected := range []delivery{{pageID, 1, id.DemoActorAstridID}, {pageID, 2, id.DemoActorErikID}} {
+					if !delivered[expected] {
+						return fmt.Errorf("missing webhook for %+v, received %v", expected, delivered)
+					}
+				}
+				return nil
 			}
 		}
 		return fmt.Errorf("page %s not found", pageID)
 	})
-
-	pagerMu.Lock()
-	gotSteps := len(pagedSteps)
-	pagerMu.Unlock()
-	if gotSteps < 2 {
-		t.Fatalf("expected at least 2 CloudEvents paging webhooks (Step 1 + Step 2), got %d", gotSteps)
-	}
 
 	// B27 (active): Deleting escalation policy while active TRIGGERED page exists MUST fail closed and keep page active!
 	if _, delActiveErr := opsClient.DeleteEscalationPolicy(ctx, connect.NewRequest(&v1.DeleteEscalationPolicyRequest{
