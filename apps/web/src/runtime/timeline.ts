@@ -3,7 +3,7 @@ import type { OidcPersonaRole } from "./persona"
 import { canViewTier, type TicketScope } from "./visibility"
 import { loadZonedClock } from "./zoned_time"
 
-export async function timelineEvents(
+export async function orderedTimeline(
   rows: TimelineEntry[],
   scope: TicketScope,
   role: OidcPersonaRole,
@@ -33,6 +33,15 @@ export async function timelineEvents(
     } else if (a.at || b.at) return a.at ? -1 : 1
     return a.entry.id > b.entry.id ? -1 : a.entry.id < b.entry.id ? 1 : 0
   })
+  return events
+}
+
+export async function timelineEvents(
+  rows: TimelineEntry[],
+  scope: TicketScope,
+  role: OidcPersonaRole,
+) {
+  const events = await orderedTimeline(rows, scope, role)
   const formatter = new Intl.DateTimeFormat(undefined, {
     year: "numeric",
     month: "short",

@@ -76,6 +76,8 @@ Deploy the API, regenerated clients and web app together. `AppendTimelineEntry` 
 
 `TransitionWorkItem` requires `comment_visibility` with a comment. Omit both fields for a state update visible to everyone with ticket access. **The status and `status_change_reason` are ticket fields.** Anyone who can read the ticket can see them even if the accompanying comment is private. Use the comment for restricted details. Check existing ticket reasons and earlier history for private information before reopening customer access. Text processing on new writes does not redact historical records, audit evidence or old command receipts.
 
+`ListTimelineEntries` returns the newest visible records first. Request up to 500 entries at a time. The default is 100. Supply `include_total_count` on the first request if a count is needed. Pass the returned `next_page_token` unchanged with the same ticket and tenant to fetch earlier entries. Omit `offset` with a token. Discard saved page tokens when deploying. The timestamp and entry ID define the order. A new reply at the top does not shift the next page.
+
 ### Blueprint routing in demo installations
 
 The namespace starter routes production orders to `platform-k8s` and other environments to `sre-payments`. Both teams are seeded for FjordBank on a fresh demo install. The bootstrap skips demo data when tickets already exist. On an existing demo, create any missing team in the target tenant or publish a routing override for that tenant. The same slug in another tenant does not satisfy the route. Configure a local test receiver before exercising paging.

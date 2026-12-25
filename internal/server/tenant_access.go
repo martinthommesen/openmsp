@@ -511,3 +511,17 @@ func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, p
 	}
 	return scope, err
 }
+
+func allowedSQLVisibilities(caller CallerPrincipal) []string {
+	var out []string
+	for _, tier := range []v1.VisibilityTier{
+		v1.VisibilityTier_VISIBILITY_TIER_PUBLIC_REQUESTER,
+		v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL,
+		v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL,
+	} {
+		if CanViewVisibility(caller, tier) {
+			out = append(out, postgres.ToSQLVisibility(tier))
+		}
+	}
+	return out
+}

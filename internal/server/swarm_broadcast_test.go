@@ -171,7 +171,7 @@ func TestPostgresSwarmResumesAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, child := range kids {
-		entries, err := db.ListTimelineEntries(ctx, sess, tenant, child.Id)
+		entries, _, err := db.ListTimelineEntries(ctx, sess, tenant, child.Id, allowedSQLVisibilities(caller), postgres.EventWindow{})
 		if err != nil || len(entries) != 2 {
 			t.Fatalf("comments on %s: %v %v", child.Id, entries, err)
 		}

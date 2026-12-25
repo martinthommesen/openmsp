@@ -57,7 +57,7 @@ Visibility and filters apply before pagination. Results sort by priority, tenant
 
 ### Ticket updates
 
-Select a ticket in Triage or choose **History** beside a ticket in the Client Portal. **Ticket updates** shows the five newest visible entries, including status changes, their reasons and notes. Times use your device's time zone. Open **Earlier updates** for older entries. Use **Refresh** to check for new replies.
+Select a ticket in Triage or choose **History** beside a ticket in the Client Portal. **Ticket updates** shows the five newest visible entries, including status changes, their reasons and notes. Times use your device's time zone. Open **Earlier updates** for the next 25 entries. Choose **Load earlier updates** to continue. Use **Refresh** to check for new replies.
 
 Check **Who can read this note** before posting. In Triage, the default includes the tenant's IT staff, admins, approvers and MSP staff with ticket access. Select **Everyone with ticket access** to respond to the requester. **MSP staff only** keeps an internal note out of customer views. A requester can only post to everyone with ticket access.
 

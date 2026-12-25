@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -179,10 +178,7 @@ type AlarmQuery struct {
 	Tenants                 []string
 	States                  []string
 	WorkItemID, ResourceURI string
-	Before                  *time.Time
-	BeforeID                string
-	Offset, Limit           int
-	IncludeTotal            bool
+	EventWindow
 }
 
 func (s *Store) ListAlarms(ctx context.Context, sess SessionContext) ([]*v1.Alarm, error) {
@@ -198,7 +194,7 @@ func (s *Store) QueryAlarms(ctx context.Context, sess SessionContext, q AlarmQue
         AND ($2::text[] IS NULL OR alarm_state=ANY($2))
         AND ($3::uuid IS NULL OR work_item_id=$3)
         AND ($4::text='' OR affected_resource_uri=$4)`
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+	err := s.WithTxOptions(ctx, sess, q.readOptions(), func(tx pgx.Tx) error {
 		args := []any{q.Tenants, q.States, nullableString(q.WorkItemID), q.ResourceURI}
 		if q.IncludeTotal {
 			if err := tx.QueryRow(ctx, "SELECT count(*)"+where, args...).Scan(&total); err != nil {

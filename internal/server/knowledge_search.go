@@ -52,17 +52,6 @@ func (s *ControlPlaneServer) SearchKnowledgeEntries(ctx context.Context, req *co
 	return connect.NewResponse(&v1.SearchKnowledgeEntriesResponse{Results: ranked[:min(limit, len(ranked))]}), nil
 }
 
-func allowedSQLVisibilities(caller CallerPrincipal) []string {
-	out := []string{"public_requester"}
-	if CanViewVisibility(caller, v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL) {
-		out = append(out, "tenant_internal")
-	}
-	if CanViewVisibility(caller, v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL) {
-		out = append(out, "msp_internal")
-	}
-	return out
-}
-
 func truncateKnowledgeSnippet(md string) string {
 	runes := []rune(md)
 	if len(runes) <= rag.SnippetRunes {

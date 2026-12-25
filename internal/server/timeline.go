@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -127,32 +126,27 @@ func (s *ControlPlaneServer) ListTimelineEntries(ctx context.Context, req *conne
 	if lErr != nil {
 		return nil, lErr
 	}
+	w, err := eventWindow(req.Msg.Page)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	var out []*v1.TimelineEntry
+	var total int64
 	if db := s.State.PGStore; db != nil {
-		out, err = db.ListTimelineEntries(ctx, sess, wi.TenantId, wi.Id)
+		out, total, err = db.ListTimelineEntries(ctx, sess, wi.TenantId, wi.Id, allowedSQLVisibilities(caller), w)
 		if err != nil {
 			return nil, mapStoreErrorToConnect(err)
 		}
 	} else {
 		s.State.mu.RLock()
-		out = CloneSlice(s.State.timelines[wi.Id])
-		s.State.mu.RUnlock()
-		slices.SortFunc(out, func(a, b *v1.TimelineEntry) int {
-			if byTime := a.CreatedAt.AsTime().Compare(b.CreatedAt.AsTime()); byTime != 0 {
-				return byTime
+		for _, e := range s.State.timelines[wi.Id] {
+			if e.TenantId == wi.TenantId && e.WorkItemId == wi.Id && CanViewVisibility(caller, e.Visibility) {
+				out = append(out, e)
 			}
-			return strings.Compare(a.Id, b.Id)
-		})
+		}
+		out, total = memoryEvents(out, w, (*v1.TimelineEntry).GetCreatedAt)
+		s.State.mu.RUnlock()
 	}
-	out = slices.DeleteFunc(out, func(e *v1.TimelineEntry) bool {
-		return e.TenantId != wi.TenantId || e.WorkItemId != wi.Id || !CanViewVisibility(caller, e.Visibility)
-	})
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListTimelineEntriesResponse{
-		Entries: paged,
-		Page:    pageResp,
-	}), nil
+	out, page := eventPage(out, w, total, (*v1.TimelineEntry).GetCreatedAt)
+	return connect.NewResponse(&v1.ListTimelineEntriesResponse{Entries: out, Page: page}), nil
 }

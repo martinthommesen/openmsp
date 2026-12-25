@@ -105,13 +105,20 @@ it("retains demo comments and state changes across refresh and counts only visib
     page: { pageSize: 1, includeTotalCount: true },
   })
   expect(page.page?.totalCount).toBe(2n)
-  expect(page.entries.map((e) => e.bodyTokenizedMd)).toEqual(["Help needed"])
+  expect(page.entries).toHaveLength(1)
+  await operations.appendTimelineEntry({
+    ...req,
+    bodyMd: "New reply",
+    idempotencyKey: "later",
+  })
   const second = await operations.listTimelineEntries({
     ...scope,
     page: { pageToken: page.page!.nextPageToken },
   })
   expect(second.entries).toHaveLength(1)
-  expect(second.entries[0]).toMatchObject({
+  expect(second.entries[0]?.bodyTokenizedMd).toBe("Help needed")
+  expect(second.page?.nextPageToken).toBe("")
+  expect(page.entries[0]).toMatchObject({
     entryType: "STATE_TRANSITION",
     fromLifecycleState: workItem!.lifecycleState,
     toLifecycleState: "IN_PROGRESS",

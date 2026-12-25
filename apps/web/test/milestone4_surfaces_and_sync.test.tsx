@@ -75,10 +75,7 @@ import {
   type WorkItemRow,
   workItemsCollection,
 } from "../src/runtime/openmsp_data"
-
-;(
-  globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }
-).IS_REACT_ACT_ENVIRONMENT = true
+import { setControlValue, waitForText } from "./dom"
 
 const encodeJwtSegment = (obj: Record<string, unknown>): string =>
   btoa(JSON.stringify(obj))
@@ -88,35 +85,6 @@ const encodeJwtSegment = (obj: Record<string, unknown>): string =>
 
 const makeFakeUnsignedJwt = (claims: Record<string, unknown>): string =>
   `${encodeJwtSegment({ alg: "EdDSA", typ: "JWT" })}.${encodeJwtSegment(claims)}.sig`
-
-const setNativeInputValue = (
-  el: HTMLInputElement | HTMLTextAreaElement,
-  val: string,
-) => {
-  const proto =
-    el instanceof HTMLTextAreaElement
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype
-  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set
-  setter?.call(el, val)
-  el.dispatchEvent(new Event("input", { bubbles: true }))
-  el.dispatchEvent(new Event("change", { bubbles: true }))
-}
-
-const waitForText = async (
-  host: HTMLElement,
-  expected: string,
-  timeoutMs = 2000,
-) => {
-  const start = Date.now()
-  while (Date.now() - start < timeoutMs) {
-    if (host.textContent?.includes(expected)) return
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 25))
-    })
-  }
-  expect(host.textContent).toContain(expected)
-}
 
 afterEach(async () => {
   setCustomRpcClientsForTests(null)
@@ -1056,7 +1024,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       const inputs = host.querySelectorAll<HTMLInputElement>('input[type="text"]')
       expect(inputs).toHaveLength(1)
       expect(inputs[0]?.value).toBe("Original")
-      await act(async () => { setNativeInputValue(inputs[0]!, "Updated") })
+      await act(async () => { setControlValue(inputs[0]!, "Updated") })
       await act(async () => {
         host.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
       })
@@ -1143,7 +1111,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
 
     // Fix slug value and re-submit -> clears error and invokes onSubmitValidated
     await act(async () => {
-      setNativeInputValue(slugInput, "payments-staging")
+      setControlValue(slugInput, "payments-staging")
     })
     await act(async () => {
       formEl.dispatchEvent(
@@ -1246,7 +1214,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       'input[placeholder*="true/false"]',
     )!
     await act(async () => {
-      setNativeInputValue(flagInput, "true, false")
+      setControlValue(flagInput, "true, false")
     })
     await act(async () => {
       host
@@ -1472,7 +1440,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     const original = JSON.parse(modalTextarea.value) as Record<string, string>
     expect(modalTextarea.getAttribute("aria-invalid")).toBe("false")
     await act(async () => {
-      setNativeInputValue(
+      setControlValue(
         modalTextarea,
         JSON.stringify({
           ...original,
@@ -1485,7 +1453,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(host.textContent).toContain("requires a new evaluation")
     // Whitespace-only must stay disabled & programmatic submit MUST NOT call decideApprovalRequest
     await act(async () => {
-      setNativeInputValue(modalTextarea, "   ")
+      setControlValue(modalTextarea, "   ")
     })
     expect(amendSubmitBtn.disabled).toBe(true)
     await act(async () => {
@@ -1497,7 +1465,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
 
     // Valid modified JSON -> enables button & sends amendOnly: true, approved: false!
     await act(async () => {
-      setNativeInputValue(
+      setControlValue(
         modalTextarea,
         JSON.stringify({ ...original, target_revision: "9c1e222" }),
       )
@@ -1538,7 +1506,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       'textarea[placeholder="Diagnostic finding or client update"]',
     )!
     await act(async () => {
-      setNativeInputValue(noteArea, "Private draft for FB-INC-1042")
+      setControlValue(noteArea, "Private draft for FB-INC-1042")
     })
     expect(noteArea.value).toBe("Private draft for FB-INC-1042")
 
@@ -1558,7 +1526,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(capturedNotes[0]!["idempotencyKey"]).toBeTruthy()
     expect(capturedNotes[1]).toEqual(capturedNotes[0])
     await act(async () => {
-      setNativeInputValue(noteArea, "Newer diagnosis")
+      setControlValue(noteArea, "Newer diagnosis")
     })
     await act(async () => {
       releaseNote()
@@ -1619,7 +1587,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       "main input[type=search]",
     )!
     await act(async () => {
-      setNativeInputValue(filter, "no matching work item")
+      setControlValue(filter, "no matching work item")
     })
     await waitForText(host, "No matching work items")
     expect(router.state.location.search).toEqual({ q: "no matching work item" })
@@ -1933,7 +1901,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       'input[placeholder="API gateway timeout in staging"]',
     )!
     await act(async () => {
-      setNativeInputValue(summaryInput, "Gateway 503 during peak checkout")
+      setControlValue(summaryInput, "Gateway 503 during peak checkout")
     })
 
     // W02: Submitting on 503 preserves draft, keeps composer open, shows error alert, and mints ZERO fake tickets!
@@ -1998,7 +1966,7 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
       'input[placeholder="API gateway timeout in staging"]',
     )!
     await act(async () => {
-      setNativeInputValue(orgDraftInput, "FjordBank-only private draft")
+      setControlValue(orgDraftInput, "FjordBank-only private draft")
     })
     expect(orgDraftInput.value).toBe("FjordBank-only private draft")
 

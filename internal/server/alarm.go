@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -225,16 +224,13 @@ func (s *ControlPlaneServer) ingestAlarmLocked(ctx context.Context, caller Calle
 }
 
 func alarmQuery(req *v1.ListAlarmsRequest) (postgres.AlarmQuery, error) {
-	page := req.Page
-	q := postgres.AlarmQuery{WorkItemID: req.WorkItemId, ResourceURI: req.AffectedResourceUri, Offset: int(page.GetOffset()), Limit: int(min(page.GetPageSize(), 500)) + 1, IncludeTotal: page.GetIncludeTotalCount()}
+	w, err := eventWindow(req.Page)
+	q := postgres.AlarmQuery{WorkItemID: req.WorkItemId, ResourceURI: req.AffectedResourceUri, EventWindow: w}
+	if err != nil {
+		return q, err
+	}
 	if q.WorkItemID != "" && !id.IsUUID(q.WorkItemID) {
 		return q, errors.New("invalid work item ID")
-	}
-	if q.Limit < 1 || q.Offset < 0 {
-		return q, errors.New("invalid alarm page size or offset")
-	}
-	if q.Limit == 1 {
-		q.Limit = 101
 	}
 	for _, st := range req.States {
 		state := postgres.ToSQLAlarmState(st)
@@ -243,21 +239,11 @@ func alarmQuery(req *v1.ListAlarmsRequest) (postgres.AlarmQuery, error) {
 		}
 		q.States = append(q.States, state)
 	}
-	if tok := page.GetPageToken(); tok != "" {
-		raw, err := base64.RawURLEncoding.DecodeString(tok)
-		at, alarmID, ok := strings.Cut(string(raw), "|")
-		before, tErr := time.Parse(time.RFC3339Nano, at)
-		if err != nil || !ok || tErr != nil || !id.IsUUID(alarmID) || q.Offset != 0 {
-			return q, errors.New("invalid alarm page token")
-		}
-		q.Before, q.BeforeID = &before, alarmID
-	}
 	return q, nil
 }
 
 func (s *State) listAlarmsLocked(caller CallerPrincipal, q postgres.AlarmQuery) ([]*v1.Alarm, int64) {
 	var out []*v1.Alarm
-	var total int64
 	for _, al := range s.alarms {
 		if !s.CanAccessTenantLocked(caller, al.TenantId) ||
 			(q.Tenants != nil && !slices.Contains(q.Tenants, al.TenantId)) ||
@@ -266,29 +252,9 @@ func (s *State) listAlarmsLocked(caller CallerPrincipal, q postgres.AlarmQuery) 
 			(q.ResourceURI != "" && al.AffectedResourceUri != q.ResourceURI) {
 			continue
 		}
-		if q.IncludeTotal {
-			total++
-		}
-		if q.Before != nil {
-			t := al.RaisedAt.AsTime()
-			if t.After(*q.Before) || (t.Equal(*q.Before) && al.Id >= q.BeforeID) {
-				continue
-			}
-		}
 		out = append(out, al)
 	}
-	slices.SortFunc(out, func(a, b *v1.Alarm) int {
-		if d := b.RaisedAt.AsTime().Compare(a.RaisedAt.AsTime()); d != 0 {
-			return d
-		}
-		return strings.Compare(b.Id, a.Id)
-	})
-	out = out[min(q.Offset, len(out)):]
-	out = out[:min(len(out), q.Limit)]
-	for i, al := range out {
-		out[i] = proto.Clone(al).(*v1.Alarm)
-	}
-	return out, total
+	return memoryEvents(out, q.EventWindow, (*v1.Alarm).GetRaisedAt)
 }
 
 func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Request[v1.ListAlarmsRequest]) (*connect.Response[v1.ListAlarmsResponse], error) {
@@ -315,7 +281,7 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 		q.Tenants = append(q.Tenants, resolved)
 	}
 
-	page := &v1.PageResponse{}
+	var total int64
 	var out []*v1.Alarm
 	if s.State.PGStore != nil {
 		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false, minZed)
@@ -323,21 +289,17 @@ func (s *ControlPlaneServer) ListAlarms(ctx context.Context, req *connect.Reques
 			return nil, sErr
 		}
 		if len(sess.AuthorizedTenantIDs) > 0 {
-			out, page.TotalCount, err = s.State.PGStore.QueryAlarms(ctx, sess, q)
+			out, total, err = s.State.PGStore.QueryAlarms(ctx, sess, q)
 			if err != nil {
 				return nil, mapStoreErrorToConnect(err)
 			}
 		}
 	} else {
 		s.State.mu.RLock()
-		out, page.TotalCount = s.State.listAlarmsLocked(caller, q)
+		out, total = s.State.listAlarmsLocked(caller, q)
 		s.State.mu.RUnlock()
 	}
-	if len(out) == q.Limit {
-		out = out[:q.Limit-1]
-		last := out[len(out)-1]
-		page.NextPageToken = base64.RawURLEncoding.EncodeToString([]byte(last.RaisedAt.AsTime().Format(time.RFC3339Nano) + "|" + last.Id))
-	}
+	out, page := eventPage(out, q.EventWindow, total, (*v1.Alarm).GetRaisedAt)
 	return connect.NewResponse(&v1.ListAlarmsResponse{
 		Alarms:      out,
 		Page:        page,

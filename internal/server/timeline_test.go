@@ -85,14 +85,27 @@ func TestTimelineCommands(t *testing.T) {
 				t.Error("raw email in stored reason")
 			}
 			page := list(&v1.PageRequest{PageSize: 1, IncludeTotalCount: true})
-			if len(page.Entries) != 1 || !proto.Equal(note, page.Entries[0]) || page.Page.TotalCount != 2 || page.Page.NextPageToken == "" {
+			if len(page.Entries) != 1 || page.Entries[0].Id == note.Id || page.Page.TotalCount != 2 || page.Page.NextPageToken == "" {
 				t.Fatalf("first page: %v", page)
 			}
-			next := list(&v1.PageRequest{PageSize: 1, PageToken: page.Page.NextPageToken})
-			if len(next.Entries) != 1 || next.Page.NextPageToken != "" {
+			if _, err := appendNote(id.NewV7(), "New reply after first page", staff); err != nil {
+				t.Fatal(err)
+			}
+			next := list(&v1.PageRequest{PageSize: 1, PageToken: page.Page.NextPageToken, IncludeTotalCount: true})
+			if len(next.Entries) != 1 || !proto.Equal(note, next.Entries[0]) || next.Page.TotalCount != 3 || next.Page.NextPageToken != "" {
 				t.Fatalf("last page: %v", next)
 			}
-			transition := next.Entries[0]
+			end := list(&v1.PageRequest{Offset: 100, PageSize: 1, IncludeTotalCount: true})
+			if len(end.Entries) != 0 || end.Page.TotalCount != 3 || end.Page.NextPageToken != "" {
+				t.Fatalf("past end: %v", end)
+			}
+			for _, bad := range []*v1.PageRequest{{PageToken: "not_a_timestamp"}, {Offset: 1, PageToken: page.Page.NextPageToken}, {PageSize: -1}} {
+				_, err := c.cp.ListTimelineEntries(ctx, v101AuthReq(&v1.ListTimelineEntriesRequest{TenantId: c.tenant, WorkItemId: first.Id, Page: bad}, c.token))
+				if connect.CodeOf(err) != connect.CodeInvalidArgument {
+					t.Errorf("invalid window accepted: %v %v", bad, err)
+				}
+			}
+			transition := page.Entries[0]
 			if transition.EntryType != "STATE_TRANSITION" || transition.AuthorKind != "human" || transition.FromLifecycleState != first.LifecycleState || transition.ToLifecycleState != "IN_PROGRESS" || transition.Visibility != staff || transition.StatusChangeReason != changed.Msg.WorkItem.StatusChangeReason || strings.Contains(transition.String(), address) {
 				t.Errorf("bad transition: %v", transition)
 			}
@@ -143,7 +156,7 @@ func TestTimelineAudienceAndReceiptAccess(t *testing.T) {
 				t.Fatalf("unauthorized transition audience: %v", err)
 			}
 			pageToken := ""
-			for _, want := range []string{"Status update", "Customer reply"} {
+			for _, want := range []string{"Customer reply", "Status update"} {
 				result, err := c.cp.ListTimelineEntries(ctx, v101AuthReq(&v1.ListTimelineEntriesRequest{TenantId: c.tenant, WorkItemId: wi.Id, Page: &v1.PageRequest{PageToken: pageToken, PageSize: 1, IncludeTotalCount: true}}, token))
 				if err != nil {
 					t.Fatal(err)

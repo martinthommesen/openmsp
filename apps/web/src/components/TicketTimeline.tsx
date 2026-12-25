@@ -2,13 +2,12 @@ import { type TimelineEntry } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import { useQuery } from "@tanstack/react-query"
+import { useInfiniteQuery } from "@tanstack/react-query"
 import { useId } from "react"
 import {
   runWithResilientRpc,
   workItemStateLabel,
 } from "../runtime/openmsp_data"
-import { tenantRows } from "../runtime/tenant_rows"
 import { timelineEvents } from "../runtime/timeline"
 import { canViewTier, ticketAudiences } from "../runtime/visibility"
 import { InlineMarkdown } from "./InlineMarkdown"
@@ -80,6 +79,27 @@ const styles = stylex.create({
 })
 
 type EventRow = Awaited<ReturnType<typeof timelineEvents>>[number]
+type HistoryPage = { events: EventRow[]; next: string; total: number }
+
+function historyRows({ pages }: { pages: HistoryPage[] }) {
+  const seen = new Set<string>()
+  const ids = new Set<string>()
+  const earlier: EventRow[] = []
+  const changed = () =>
+    new Error("Ticket history changed. Refresh to try again.")
+  for (const [index, page] of pages.entries()) {
+    if (page.next && (!page.events.length || seen.has(page.next)))
+      throw changed()
+    seen.add(page.next)
+    for (const row of page.events) {
+      if (ids.has(row.entry.id)) throw changed()
+      ids.add(row.entry.id)
+      if (index > 0) earlier.push(row)
+    }
+  }
+  const recent = pages[0]!.events
+  return { recent, earlier, count: pages[0]!.total - recent.length }
+}
 
 function author(entry: TimelineEntry, actorId: string) {
   if (entry.authorPseudonymId === actorId) return "You"
@@ -156,30 +176,39 @@ export function TicketTimeline({ notes }: { notes: TicketNotes }) {
   const tiers = [...ticketAudiences].filter(([tier]) =>
     canViewTier(persona.role, tier),
   )
-  const history = useQuery({
+  const history = useInfiniteQuery({
     queryKey: key,
     gcTime: 0,
     refetchOnWindowFocus: "always",
     retry: false,
-    queryFn: async ({ signal }) => {
+    initialPageParam: "",
+    queryFn: async ({ pageParam, signal }): Promise<HistoryPage> => {
       const scope = { tenantId: ticket.tenantId, workItemId: ticket.id }
-      const rows = await runWithResilientRpc(
+      const page = {
+        pageToken: pageParam,
+        pageSize: pageParam ? 25 : 5,
+        includeTotalCount: !pageParam,
+      }
+      const result = await runWithResilientRpc(
         "OperationsService.ListTimelineEntries",
         (c, s) =>
-          tenantRows(scope.tenantId, async (page) => {
-            const result = await c.operations.listTimelineEntries(
-              { ...scope, page },
-              { signal: s },
-            )
-            return { rows: result.entries, page: result.page }
-          }),
+          c.operations.listTimelineEntries({ ...scope, page }, { signal: s }),
         signal,
       )
-      return timelineEvents(rows, scope, persona.role)
+      return {
+        events: await timelineEvents(result.entries, scope, persona.role),
+        next: result.page?.nextPageToken ?? "",
+        total: Number(result.page?.totalCount ?? 0),
+      }
     },
+    getNextPageParam: (page) => page.next || undefined,
+    select: historyRows,
   })
-  const events = history.isError ? [] : (history.data ?? [])
-  const recent = 5
+  const data = history.data
+  const loadEarlier = () => {
+    if (history.hasNextPage && !history.isFetching)
+      void history.fetchNextPage({ cancelRefetch: false })
+  }
   return (
     <div {...stylex.props(styles.timeline)}>
       <div {...stylex.props(ui.rowBetween)}>
@@ -204,15 +233,33 @@ export function TicketTimeline({ notes }: { notes: TicketNotes }) {
               : "Could not load ticket updates. Select Refresh to try again."
           }
         />
-      ) : events.length ? (
+      ) : data?.recent.length ? (
         <>
-          <Updates rows={events.slice(0, recent)} actorId={persona.actorId} />
-          {events.length > recent && (
-            <details>
+          <Updates rows={data.recent} actorId={persona.actorId} />
+          {(history.hasNextPage || data.earlier.length > 0) && (
+            <details
+              onToggle={(event) => {
+                if (event.currentTarget.open && !data.earlier.length)
+                  loadEarlier()
+              }}
+            >
               <summary {...stylex.props(styles.earlier)}>
-                Earlier updates ({events.length - recent})
+                Earlier updates{data.count > 0 ? ` (${data.count})` : ""}
               </summary>
-              <Updates rows={events.slice(recent)} actorId={persona.actorId} />
+              {data.earlier.length > 0 && (
+                <Updates rows={data.earlier} actorId={persona.actorId} />
+              )}
+              {history.hasNextPage && (
+                <Button
+                  compact
+                  disabled={history.isFetching}
+                  onClick={loadEarlier}
+                >
+                  {history.isFetchingNextPage
+                    ? "Loading updates…"
+                    : "Load earlier updates"}
+                </Button>
+              )}
             </details>
           )}
         </>
