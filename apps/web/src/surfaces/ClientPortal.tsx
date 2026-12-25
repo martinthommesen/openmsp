@@ -60,6 +60,7 @@ import {
 } from "../runtime/openmsp_data"
 
 const styles = stylex.create({
+  reviewPanel: { display: { default: "flex", ":empty": "none" } },
   portalShell: {
     minHeight: "100dvh",
     display: "flex",
@@ -597,7 +598,12 @@ export function ClientPortal() {
             </p>
           )}
           {receipt ? (
-            <div ref={focusReceipt} tabIndex={-1} {...stylex.props(ui.wrap)}>
+            <div
+              key={receipt}
+              ref={focusReceipt}
+              tabIndex={-1}
+              {...stylex.props(ui.wrap)}
+            >
               <InlineAlert
                 tone="healthy"
                 message={receipt}
@@ -885,8 +891,8 @@ export function ClientPortal() {
                   </section>
                 </div>
                 <div {...stylex.props(styles.stack)}>
-                  {pendingClientApprovals.length > 0 ? (
-                    <section {...stylex.props(ui.panel)}>
+                  <section {...stylex.props(ui.panel, styles.reviewPanel)}>
+                    {pendingClientApprovals.length > 0 && (
                       <div {...stylex.props(ui.panelHeader)}>
                         <h2
                           id="portal-review"
@@ -899,13 +905,15 @@ export function ClientPortal() {
                           {pendingClientApprovals.length} pending
                         </StatusBadge>
                       </div>
-                      <ApprovalInbox
-                        requests={pendingClientApprovals}
-                        canReview={canSign}
-                        onResult={setReceipt}
-                      />
-                    </section>
-                  ) : null}
+                    )}
+                    {/* The live queue can empty before the last decision returns. */}
+                    <ApprovalInbox
+                      key={draftScopeKey}
+                      requests={pendingClientApprovals}
+                      canReview={canSign}
+                      onResult={setReceipt}
+                    />
+                  </section>
 
                   <PortalTickets
                     tenantId={effectiveTenantId}

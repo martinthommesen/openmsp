@@ -275,7 +275,7 @@ export function ApprovalInbox({
               ? "Temporary access granted for " +
                 tenantName(review.tenantId) +
                 "."
-              : "Approval complete for " + review.id + ".",
+              : "Approval complete for " + tenantName(review.tenantId) + ".",
       )
     } catch (err) {
       setError(
@@ -287,6 +287,7 @@ export function ApprovalInbox({
       setBusy(undefined)
     }
   }
+  if (!requests.length && !review && !busy && !error) return null
   return (
     <div {...stylex.props(styles.inbox)}>
       {!review && busy && (
@@ -422,7 +423,7 @@ export function ApprovalInbox({
                 tenant={tenantName(current.tenantId)}
               />
             )}
-            {blocked && <InlineAlert tone="warning" message={blocked} />}
+            {!busy && blocked && <InlineAlert tone="warning" message={blocked} />}
             {error && <InlineAlert tone="error" message={error} />}
             <div {...stylex.props(ui.rowBetween)}>
               <Button

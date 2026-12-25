@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { create } from "@bufbuild/protobuf"
-import { projectWorkItemMutationResponse } from "../src/runtime/openmsp_data"
+import {
+  getClients,
+  PERSONA_PRESETS,
+  projectWorkItemMutationResponse,
+  switchActivePersonaAndPurgeCaches,
+} from "../src/runtime/openmsp_data"
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   BlueprintKind,
@@ -305,4 +310,31 @@ it("replaces the entire help and ticket forms on each organization switch", asyn
       id === first ? "Private draft" : "",
     )
   }
+})
+
+it("confirms the final client vote after the live queue removes its last proposal", async () => {
+  await setupTestSessionWithClients(null)
+  const { intelligence } = getClients()
+  const { approval } = await intelligence.getApprovalRequest({
+    tenantId: tenant,
+    approvalRequestId: DEMO_IDS.approvalApr501,
+  })
+  await intelligence.decideApprovalRequest({
+    tenantId: tenant,
+    approvalRequestId: approval!.id,
+    approved: true,
+    expectedPayloadJcsSha256: approval!.currentPayloadJcsSha256,
+    idempotencyKey: "operator-vote",
+  })
+  const approver = PERSONA_PRESETS.find((p) => p.role === "client_approver")!
+  await switchActivePersonaAndPurgeCaches(approver)
+  const { host } = await mountAppAt("/portal")
+  const { press } = actions(host)
+  await press("Review change")
+  await press("Co-sign change")
+  await waitFor(() => expect(host.querySelector("#portal-review")).toBeNull())
+  await waitForText(host, "Approval complete for FjordBank ASA.")
+  expect(host.querySelector("dialog[open]")).toBeNull()
+  expect(document.activeElement).not.toBe(document.body)
+  expect(document.activeElement?.textContent).toContain("Approval complete")
 })
