@@ -129,6 +129,8 @@ async function selectTargetTenant(host: HTMLElement, tenantId: string) {
   })
 }
 
+const mountedApps = new Set<() => Promise<void>>()
+
 async function mountAppAt(initialPath: string) {
   const history = createMemoryHistory({ initialEntries: [initialPath] })
   const router = createRouter({
@@ -141,6 +143,16 @@ async function mountAppAt(initialPath: string) {
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
+  const unmount = async () => {
+    if (!mountedApps.delete(unmount)) return
+    await act(async () => {
+      root.unmount()
+    })
+    queryClient.clear()
+    history.destroy()
+    host.remove()
+  }
+  mountedApps.add(unmount)
   await act(async () => {
     await router.load()
     root.render(
@@ -149,19 +161,7 @@ async function mountAppAt(initialPath: string) {
       </QueryClientProvider>,
     )
   })
-  return {
-    host,
-    root,
-    router,
-    queryClient,
-    unmount: async () => {
-      await act(async () => {
-        root.unmount()
-      })
-      queryClient.clear()
-      host.remove()
-    },
-  }
+  return { host, router, queryClient, unmount }
 }
 
 async function setupTestSessionWithClients(
@@ -201,20 +201,22 @@ const FIXTURE_TENANTS = [
 ]
 
 afterEach(async () => {
+  // A failed assertion must not leave a query observer or router mounted
+  // while the next test switches persona.
+  for (const unmount of mountedApps) await unmount()
   setCustomRpcClientsForTests(null)
   await enableTestDemoMode(false)
 })
 
 describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
-  it("exposes 9 routes + /on-call, enforces W06 aggregate guard before demo actions, and uses waitFor instead of fixed sleeps", async () => {
+  it("requires a tenant selection before acknowledging a demo page", async () => {
     expect(OPERATOR_PRIMARY_ROUTES.some((r) => r.to === "/on-call")).toBe(true)
     const routeTree = createOpenMspRouteTree()
     expect(Object.keys(routeTree.children ?? {}).length).toBe(10)
 
     await setupTestSessionWithClients(null)
 
-    const mounted = await mountAppAt("/on-call")
-    const { host, router } = mounted
+    const { host } = await mountAppAt("/on-call")
 
     // W06: Unbound MSP operator starts in aggregate read-only mode until Target Tenant is chosen.
     await waitFor(() => {
@@ -241,8 +243,12 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await waitFor(() => {
       expect(host.textContent).toContain("Acknowledged")
     })
+  })
 
-    // Navigate to /governance-audit and verify TMF635 Usage & SLA Metering + SCIM 2.0 tabs
+  it("verifies the signed statement after navigating from on-call to governance", async () => {
+    await setupTestSessionWithClients(null)
+    const { host, router } = await mountAppAt("/on-call")
+    await waitFor(() => expect(host.textContent).toContain("Aggregate Read-Only"))
     await act(async () => {
       await router.navigate({ to: "/governance-audit" })
     })
@@ -278,7 +284,12 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await waitFor(() => {
       expect(host.textContent).toContain("HMAC Verified")
     })
+  })
 
+  it("reviews group access and issues, hides and revokes a one-time SCIM credential", async () => {
+    await setupTestSessionWithClients(null)
+    const { host } = await mountAppAt("/governance-audit")
+    await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
     const scimTab = Array.from(host.querySelectorAll('[role="tab"]')).find(
       (el) => el.textContent?.includes("SCIM 2.0 Provisioning"),
     ) as HTMLButtonElement | undefined
@@ -397,8 +408,12 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(revoke()).toBeNull()
       expect(host.textContent).toContain("Revoked Managed directory.")
     })
+  })
 
-    // Navigate to /blueprints-sla and verify GitOps label renders
+  it("identifies managed blueprints and restricts billing actions on an auditor switch", async () => {
+    await setupTestSessionWithClients(null)
+    const { host, router } = await mountAppAt("/governance-audit")
+    await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
     await act(async () => {
       await router.navigate({ to: "/blueprints-sla" })
     })
@@ -435,8 +450,6 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       expect(host.textContent).toContain("Signed TMF635 Usage & SLA Statements")
       expect(host.textContent).not.toContain("Generate Billing Period Statement")
     })
-
-    await mounted.unmount()
   })
 
   it("separates choosing a portal persona from reviewing and signing a specific change", async () => {
