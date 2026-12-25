@@ -392,15 +392,30 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       service(IntelligenceService, {
         listApprovalRequests: (req) => {
           pages.push(req)
+          if (resolved) return { items: [], page: { totalCount: 0n } }
+          if (req.page?.pageToken === "older")
+            return { items: [proposal], page: { totalCount: 11n } }
           return {
-            items: resolved ? [] : [proposal],
-            page: { totalCount: resolved ? 0n : 1n },
+            items: Array.from({ length: 10 }, (_, i) => ({
+              ...proposal,
+              id: "newer-" + i,
+            })),
+            page: { totalCount: 11n, nextPageToken: "older" },
           }
         },
         decideApprovalRequest: (req) => {
           decisions.push(req)
           if (decisions.length === 1)
             throw new ConnectError("response lost", Code.Unavailable)
+          if (decisions.length === 2)
+            return {
+              approval: {
+                ...proposal,
+                version: 2n,
+                status: "REJECTED",
+                currentPayloadJcsSha256: "not-reviewed",
+              },
+            }
           resolved = true
           return { approval: { ...proposal, version: 2n, status: "REJECTED" } }
         },
@@ -433,6 +448,30 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         tenantIds: [],
         page: { pageSize: 10 },
       })
+      const queue = Array.from(host.querySelectorAll("h2")).find(
+        (h) => h.textContent === "Peer requests",
+      )!
+      const section = queue.closest("section")!
+      const label = button("Review access").getAttribute("aria-describedby")!
+      expect(document.getElementById(label)?.textContent).toContain(
+        "Beta Energy ASA",
+      )
+      expect(section.textContent).toContain("10 of 11 requests")
+      expect(section.textContent).toContain("Restore the connection")
+      const goToOlder = async () => {
+        const next = Array.from(section.querySelectorAll("button")).find(
+          (button) => button.textContent === "Next",
+        )!
+        await act(async () => next.click())
+        await waitFor(() => expect(section.textContent).toContain("Page 2"))
+        expect(pages.at(-1)?.page?.pageToken).toBe("older")
+        expect(document.activeElement).toBe(queue)
+      }
+      await goToOlder()
+      await act(async () => button("Refresh from start").click())
+      await waitFor(() => expect(section.textContent).toContain("Page 1"))
+      expect(pages.at(-1)?.page?.pageToken).toBe("")
+      await goToOlder()
       await act(async () => button("Review access").click())
       const dialog = host.querySelector("dialog[open]")!
       for (const text of [
@@ -447,9 +486,16 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
       await waitFor(() => expect(dialog.textContent).toContain("response lost"))
       await act(async () => button("Reject request").click())
       await waitFor(() =>
+        expect(dialog.textContent).toContain("could not be confirmed"),
+      )
+      await act(async () => button("Reject request").click())
+      await waitFor(() =>
         expect(host.textContent).toContain("No peer requests are waiting."),
       )
-      expect(decisions).toHaveLength(2)
+      expect(pages.at(-1)?.page?.pageToken).toBe("")
+      expect(document.activeElement).toBe(queue)
+      expect(decisions).toHaveLength(3)
+      expect(decisions[2]).toEqual(decisions[0])
       expect(decisions[0]).toMatchObject({
         tenantId: TENANT_B,
         expectedPayloadJcsSha256: "reviewed",

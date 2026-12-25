@@ -1,7 +1,7 @@
 import { Button, InlineAlert, ModalDialog } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import React, { useState } from "react"
+import React, { useId, useState } from "react"
 
 import { useShellContext } from "../router"
 import {
@@ -19,6 +19,8 @@ import { ui } from "./workspace.styles"
 
 const styles = stylex.create({
   inbox: { minInlineSize: 0, overflowWrap: "anywhere" },
+  requests: { margin: 0, padding: 0, listStyle: "none" },
+  body: { flex:"1 1 18rem",minInlineSize: 0, display: "grid", gap: "0.25rem" },
   row: {
     paddingBlock: "0.75rem",
     borderBottomColor: tokens.borderDefault,
@@ -211,6 +213,7 @@ export function ApprovalInbox({
   refreshing,
 }: InboxProps) {
   const { persona, authorizedTenants } = useShellContext()
+  const prefix = useId()
   const decisions = useApprovalDecision(persona.actorId)
   const [review, setReview] = useState<ApprovalRow>()
   const [error, setError] = useState("")
@@ -298,93 +301,104 @@ export function ApprovalInbox({
           onDismiss={() => setError("")}
         />
       )}
-      {requests.map((apr) => {
-        const access = accessDetails(apr)
-        const isJit = isAccessRequest(apr)
-        const reason = approvalBlock(apr, persona, now)
-        const title = isJit
-          ? access
-            ? accessDuration(access.seconds) + " of access"
-            : "Temporary access"
-          : apr.mcpToolName
-        return (
-          <div key={apr.id} {...stylex.props(ui.rowBetween, styles.row)}>
-            <div {...stylex.props(ui.grow)}>
-              <strong>{title}</strong>
-              {!isJit && (
-                <div {...stylex.props(ui.meta)}>
-                  {apr.requireClientProdCosign
-                    ? "MSP and client approval"
-                    : "Independent approval"}{" "}
-                  · {apr.decisionCount}{" "}
-                  {apr.decisionCount === 1 ? "vote" : "votes"}
-                  {apr.requiredServices.length > 0 &&
-                    " · " +
-                      apr.coveredServices.length +
-                      "/" +
-                      apr.requiredServices.length +
-                      " services covered"}
+      {requests.length > 0 && (
+        <ul {...stylex.props(styles.requests)}>
+          {requests.map((apr) => {
+            const titleId = prefix + apr.id
+            const access = accessDetails(apr)
+            const isJit = isAccessRequest(apr)
+            const reason = approvalBlock(apr, persona, now)
+            const due = deadline(apr)
+            return (
+              <li key={apr.id} {...stylex.props(ui.rowBetween, styles.row)}>
+                <div {...stylex.props(styles.body)}>
+                  <strong id={titleId}>
+                    {isJit ? (
+                      <>
+                        <bdi>{tenantName(apr.tenantId)}</bdi> ·{" "}
+                        {access
+                          ? accessDuration(access.seconds) + " of access"
+                          : "Temporary access"}
+                      </>
+                    ) : (
+                      apr.mcpToolName
+                    )}
+                  </strong>
+                  {access && (
+                    <div dir="auto" {...stylex.props(ui.snippet)}>
+                      {access.justification}
+                    </div>
+                  )}
+                  {!isJit && (
+                    <div {...stylex.props(ui.meta)}>
+                      {apr.requireClientProdCosign
+                        ? "MSP and client approval"
+                        : "Independent approval"}{" "}
+                      · {apr.decisionCount}{" "}
+                      {apr.decisionCount === 1 ? "vote" : "votes"}
+                      {apr.requiredServices.length > 0 &&
+                        " · " +
+                          apr.coveredServices.length +
+                          "/" +
+                          apr.requiredServices.length +
+                          " services covered"}
+                    </div>
+                  )}
+                  {!isJit && requests.length > 1 && (
+                    <div {...stylex.props(ui.mono)}>Request {apr.id}</div>
+                  )}
+                  <div {...stylex.props(ui.meta)}>
+                    {due ? "Decide by " + due : "Deadline unavailable"}
+                  </div>
+                  {canReview && reason && (
+                    <p {...stylex.props(ui.meta)}>{reason}</p>
+                  )}
                 </div>
-              )}
-              {requests.length > 1 && (
-                <div {...stylex.props(ui.mono)}>Request {apr.id}</div>
-              )}
-              {isJit && (
-                <div {...stylex.props(ui.meta)}>
-                  <bdi>{tenantName(apr.tenantId)}</bdi> · Requester{" "}
-                  {apr.requesterPseudonymId}
+                <div {...stylex.props(ui.actions)}>
+                  {onAmend &&
+                    canReview &&
+                    !isJit &&
+                    apr.status === "PENDING" &&
+                    !!apr.expiresAtMs &&
+                    apr.expiresAtMs > now &&
+                    !!due &&
+                    !!apr.currentPayloadJcsSha256 && (
+                      <Button
+                        compact
+                        aria-describedby={titleId}
+                        disabled={!!busy || refreshing}
+                        onClick={() => onAmend(apr)}
+                      >
+                        Edit proposal
+                      </Button>
+                    )}
+                  {canReview && !reason ? (
+                    <Button
+                      compact
+                      aria-describedby={titleId}
+                      disabled={!!busy || refreshing}
+                      onClick={() => {
+                        setError("")
+                        setReview(apr)
+                      }}
+                    >
+                      {isJit ? "Review access" : "Review change"}
+                    </Button>
+                  ) : (
+                    !canReview && (
+                      <span {...stylex.props(ui.meta)}>
+                        {onAmend
+                          ? "Waiting for an authorized reviewer."
+                          : "Waiting for a client approver."}
+                      </span>
+                    )
+                  )}
                 </div>
-              )}
-              <div {...stylex.props(ui.meta)}>
-                {deadline(apr)
-                  ? "Decide by " + deadline(apr)
-                  : "Deadline unavailable"}
-              </div>
-              {canReview && reason && (
-                <p {...stylex.props(ui.meta)}>{reason}</p>
-              )}
-            </div>
-            <div {...stylex.props(ui.actions)}>
-              {onAmend &&
-                canReview &&
-                !isJit &&
-                apr.status === "PENDING" &&
-                !!apr.expiresAtMs &&
-                apr.expiresAtMs > now &&
-                !!deadline(apr) &&
-                !!apr.currentPayloadJcsSha256 && (
-                  <Button
-                    compact
-                    disabled={!!busy || refreshing}
-                    onClick={() => onAmend(apr)}
-                  >
-                    Edit proposal
-                  </Button>
-                )}
-              {canReview && !reason ? (
-                <Button
-                  compact
-                  disabled={!!busy || refreshing}
-                  onClick={() => {
-                    setError("")
-                    setReview(apr)
-                  }}
-                >
-                  {isJit ? "Review access" : "Review change"}
-                </Button>
-              ) : (
-                !canReview && (
-                  <span {...stylex.props(ui.meta)}>
-                    {onAmend
-                      ? "Waiting for an authorized reviewer."
-                      : "Waiting for a client approver."}
-                  </span>
-                )
-              )}
-            </div>
-          </div>
-        )
-      })}
+              </li>
+            )
+          })}
+        </ul>
+      )}
       <ModalDialog
         open={!!review}
         title={
@@ -402,10 +416,12 @@ export function ApprovalInbox({
       >
         {review && (
           <div {...stylex.props(ui.formStack, styles.inbox)}>
-            <RequestDetails
-              request={current ?? review}
-              tenant={tenantName(review.tenantId)}
-            />
+            {current && canReview && (
+              <RequestDetails
+                request={current}
+                tenant={tenantName(current.tenantId)}
+              />
+            )}
             {blocked && <InlineAlert tone="warning" message={blocked} />}
             {error && <InlineAlert tone="error" message={error} />}
             <div {...stylex.props(ui.rowBetween)}>

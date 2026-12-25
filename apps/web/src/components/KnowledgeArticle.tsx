@@ -68,16 +68,6 @@ const styles = stylex.create({
     fontWeight: 650,
     letterSpacing: "-0.01em",
   },
-  snippet: {
-    display: "-webkit-box",
-    WebkitBoxOrient: "vertical",
-    WebkitLineClamp: 2,
-    overflow: "hidden",
-    fontSize: "0.875rem",
-    lineHeight: 1.5,
-    maxInlineSize: "90ch",
-    color: tokens.textSecondary,
-  },
   text: {
     margin: 0,
     fontSize: "0.9375rem",
@@ -132,7 +122,7 @@ export function ArticleResult({
         {article.title}
         <span aria-hidden="true" {...stylex.props(styles.target)} />
       </button>
-      <span {...stylex.props(styles.snippet)}>{article.snippetMd}</span>
+      <span {...stylex.props(ui.snippet)}>{article.snippetMd}</span>
     </div>
   )
 }

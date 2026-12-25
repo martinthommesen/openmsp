@@ -235,6 +235,16 @@ export const ui = stylex.create({
     gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 9rem), 1fr))",
     gap: "0.5rem",
   },
+  snippet: {
+    display: "-webkit-box",
+    WebkitBoxOrient: "vertical",
+    WebkitLineClamp: 2,
+    overflow: "hidden",
+    fontSize: "0.875rem",
+    lineHeight: 1.5,
+    maxInlineSize: "90ch",
+    color: tokens.textSecondary,
+  },
   description: {
     maxInlineSize: "75ch",
     lineHeight: 1.55,

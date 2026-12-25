@@ -1,4 +1,7 @@
-import type { OpenMspClients } from "@openmsp/rpc-contracts"
+import type {
+  ApprovalRequestSummary,
+  OpenMspClients,
+} from "@openmsp/rpc-contracts"
 import { useQueryClient } from "@tanstack/react-query"
 
 import {
@@ -6,6 +9,7 @@ import {
   refreshCollectionsFromStream,
   runWithResilientRpc,
 } from "./openmsp_data"
+import { canonicalizeJsonForCompare } from "./json_compare"
 import { useCommandAttempts } from "./useCommandAttempts"
 
 type Decision = Parameters<
@@ -14,6 +18,42 @@ type Decision = Parameters<
   tenantId: string
   approvalRequestId: string
   expectedPayloadJcsSha256: string
+}
+
+// A reply for another revision must neither update the local inbox nor
+// dismiss the review. Edits replace the payload, votes keep it unchanged.
+function confirms(
+  request: Decision,
+  approval: ApprovalRequestSummary,
+  complete: boolean,
+) {
+  const digest = approval.currentPayloadJcsSha256
+  if (
+    !digest ||
+    approval.id !== request.approvalRequestId ||
+    approval.tenantId !== request.tenantId
+  )
+    return false
+  if (request.amendOnly || request.modifiedPayloadJson !== undefined) {
+    if (
+      complete ||
+      approval.status !== "PENDING" ||
+      digest === request.expectedPayloadJcsSha256 ||
+      !request.modifiedPayloadJson
+    )
+      return false
+    try {
+      return (
+        canonicalizeJsonForCompare(JSON.parse(request.modifiedPayloadJson)) ===
+        canonicalizeJsonForCompare(JSON.parse(approval.currentPayloadJson))
+      )
+    } catch {
+      return false
+    }
+  }
+  if (digest !== request.expectedPayloadJcsSha256) return false
+  if (!request.approved) return !complete && approval.status === "REJECTED"
+  return approval.status === (complete ? "APPROVED" : "PENDING")
 }
 
 export function useApprovalDecision(actorId: string) {
@@ -40,8 +80,7 @@ export function useApprovalDecision(actorId: string) {
         const approval = response.approval
         if (
           !approval ||
-          approval.id !== request.approvalRequestId ||
-          approval.tenantId !== request.tenantId
+          !confirms(request, approval, response.quorumFullySatisfied)
         ) {
           throw new Error(
             "The decision could not be confirmed for this proposal. Retry with the same details.",
