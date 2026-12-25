@@ -19,16 +19,16 @@ import (
 )
 
 type storedGraphMergedState struct {
-	Attributes       map[string]any `json:"attributes"`
-	Predicate        string         `json:"predicate"`
-	ObjectTenantID   string         `json:"object_tenant_id"`
-	ObjectLayer      string         `json:"object_layer"`
-	ObjectURI        string         `json:"object_uri"`
-	HighestSource    string         `json:"highest_source"`
-	FreshnessPolicy  string         `json:"freshness_policy"`
-	TTLSeconds       int            `json:"ttl_seconds"`
-	StaleAfterMS     int64          `json:"stale_after_epoch_ms"`
-	LastObservedUnix int64          `json:"last_observed_unix"`
+	Attributes      map[string]any `json:"attributes"`
+	Predicate       string         `json:"predicate"`
+	ObjectTenantID  string         `json:"object_tenant_id"`
+	ObjectLayer     string         `json:"object_layer"`
+	ObjectURI       string         `json:"object_uri"`
+	HighestSource   string         `json:"highest_source"`
+	FreshnessPolicy string         `json:"freshness_policy"`
+	TTLSeconds      int            `json:"ttl_seconds"`
+	StaleAfterMS    int64          `json:"stale_after_epoch_ms"`
+	LastObservedMS  int64          `json:"last_observed_epoch_ms"`
 }
 
 func snapshotKeySHA256(isEdge bool, subjectURI, predicate, objectTenantID, objectURI string) string {
@@ -239,7 +239,7 @@ func applyLockedGraphAssertionTx(ctx context.Context, tx pgx.Tx, record *graph.A
 			Attributes: merged.Attributes, Predicate: merged.Predicate, ObjectTenantID: merged.ObjectTenantID,
 			ObjectLayer: merged.ObjectLayer, ObjectURI: merged.ObjectURI, HighestSource: merged.SourceConnector,
 			FreshnessPolicy: merged.FreshnessPolicy, TTLSeconds: merged.TTLSeconds,
-			StaleAfterMS: merged.StaleAfterEpochMS, LastObservedUnix: merged.Now.Unix(),
+			StaleAfterMS: merged.StaleAfterEpochMS, LastObservedMS: merged.Now.UnixMilli(),
 		})
 		if err != nil {
 			return err
@@ -324,7 +324,7 @@ func snapshotAssertion(tenant, uri, layer, subtype string, edge, cosign bool, ra
 	if err := json.Unmarshal(raw, &merged); err != nil {
 		return graph.Assertion{}, fmt.Errorf("decode graph snapshot: %w", err)
 	}
-	if merged.StaleAfterMS == 0 || merged.LastObservedUnix == 0 || merged.HighestSource == "" {
+	if merged.StaleAfterMS == 0 || merged.LastObservedMS == 0 || merged.HighestSource == "" {
 		return graph.Assertion{}, errors.New("incomplete graph snapshot")
 	}
 	if merged.Attributes == nil {
@@ -342,7 +342,7 @@ func snapshotAssertion(tenant, uri, layer, subtype string, edge, cosign bool, ra
 		Predicate: merged.Predicate, ObjectTenantID: merged.ObjectTenantID, ObjectLayer: merged.ObjectLayer,
 		ObjectURI: merged.ObjectURI, Attributes: merged.Attributes, SourceConnector: merged.HighestSource,
 		FreshnessPolicy: merged.FreshnessPolicy, TTLSeconds: merged.TTLSeconds, StaleAfterEpochMS: merged.StaleAfterMS,
-		CallerIsMSP: true, Now: time.Unix(merged.LastObservedUnix, 0).UTC(),
+		CallerIsMSP: true, Now: time.UnixMilli(merged.LastObservedMS).UTC(),
 	}, nil
 }
 
@@ -383,7 +383,7 @@ func (s *Store) ListGraphNodes(ctx context.Context, sess SessionContext, filter 
 // tenant list narrows RLS scope for callers with a wider administrative role.
 func inventoryTx(ctx context.Context, tx pgx.Tx, tenantIDs []string, filter graph.NodeFilter) ([]graph.NodeSnapshot, error) {
 	rows, err := tx.Query(ctx, `
-        SELECT n.tenant_id::text, n.sid_uri,n.sid_layer::text,n.subtype,n.require_client_prod_cosign,n.merged_state,n.active_sources,n.updated_at
+        SELECT n.tenant_id::text, n.sid_uri,n.sid_layer::text,n.subtype,n.require_client_prod_cosign,n.merged_state,n.active_sources
           FROM public.graph_snapshots n
          WHERE n.tenant_id=ANY($1::uuid[]) AND NOT n.is_edge
            AND ($2='' OR n.sid_layer::text=$2)
@@ -400,8 +400,7 @@ func inventoryTx(ctx context.Context, tx pgx.Tx, tenantIDs []string, filter grap
 		var tenant, uri, layer, subtype string
 		var cosign bool
 		var merged, sources []byte
-		var updated time.Time
-		if err := row.Scan(&tenant, &uri, &layer, &subtype, &cosign, &merged, &sources, &updated); err != nil {
+		if err := row.Scan(&tenant, &uri, &layer, &subtype, &cosign, &merged, &sources); err != nil {
 			return graph.NodeSnapshot{}, err
 		}
 		a, err := snapshotAssertion(tenant, uri, layer, subtype, false, cosign, merged)
@@ -412,7 +411,6 @@ func inventoryTx(ctx context.Context, tx pgx.Tx, tenantIDs []string, filter grap
 		if err != nil {
 			return graph.NodeSnapshot{}, err
 		}
-		a.Now = updated
 		return a.Node(active), nil
 	})
 }

@@ -293,3 +293,27 @@ func TestAlarmPageMigrationRequiresOneActivePagePerPolicy(t *testing.T) {
 		t.Fatalf("pages after upgrade: %d, %v", count, err)
 	}
 }
+
+func TestGraphObservationMigration(t *testing.T) {
+	ctx := t.Context()
+	conn := migrationTestConn(t)
+	defer conn.Close(ctx)
+	upgrade := tempTableUpgrade(t, schemas.PostgresGraphObservationMS)
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE graph_snapshots (merged_state jsonb);
+        INSERT INTO graph_snapshots VALUES
+          ('{"last_observed_unix":1796900119,"attributes":{"occurred_at_epoch_ms":1796900100123}}'),
+          ('{"last_observed_epoch_ms":1796900119981}');`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := conn.Exec(ctx, upgrade); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var correct bool
+	if err := conn.QueryRow(ctx, `SELECT jsonb_agg(merged_state ORDER BY merged_state->'last_observed_epoch_ms') =
+         '[{"last_observed_epoch_ms":1796900119000,"attributes":{"occurred_at_epoch_ms":1796900100123}},
+           {"last_observed_epoch_ms":1796900119981}]'::jsonb FROM pg_temp.graph_snapshots`).Scan(&correct); err != nil || !correct {
+		t.Fatalf("migration changed an event, duplicated its clock or lost precision: %v", err)
+	}
+}

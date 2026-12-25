@@ -1304,6 +1304,11 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	checkSharedIDs := seedGraphCollision(t, ctx, operatorGraph)
 	waitReady(t, ctx, "tenant-scoped paths on the active graph", 25*time.Second, checkSharedIDs)
 
+	checkHistory := seedChangeHistory(t, ctx, operatorGraph)
+	waitReady(t, ctx, "projected deployment history", 25*time.Second, func(ctx context.Context) error {
+		return checkHistory(ctx, cpStateA.Neo4j.Pods[0])
+	})
+
 	// Test Cross-Pod Stateless Capability JTI Single-Use Consumption (`Hardening-Q1`):
 	// Mint `ALLOW_AUTO` capability token on Pod A -> consume once on Pod A -> replay on Pod B MUST fail!
 	osloAgentOpt := bearerOpt(t, cpStateA, id.TemporalWorkerID, "agent_worker", id.DemoTenantOsloLogisticsID)
@@ -1404,6 +1409,10 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		return nil
 	})
 
+	if err := checkHistory(ctx, cpStateB.Neo4j.Pods[1]); err != nil {
+		t.Fatalf("cold projection: %v", err)
+	}
+
 	// Prove cold-seeded standby `neo4j-1` serves `GetServiceSubgraph` AND preserves `ALLOW_AUTO`!
 	subColdSeeded, err := erikTopoB.GetServiceSubgraph(ctx, connect.NewRequest(&v1.GetServiceSubgraphRequest{
 		TenantId:   id.DemoTenantOsloLogisticsID,
@@ -1434,6 +1443,9 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 		t.Fatalf("docker stop neo4j-1 failed: %v (%s)", err, out)
 	}
 
+	if err := checkHistory(ctx, nil); err != nil {
+		t.Fatalf("PostgreSQL history: %v", err)
+	}
 	if err := checkSharedIDs(ctx); err != nil {
 		t.Fatalf("PostgreSQL graph fallback: %v", err)
 	}

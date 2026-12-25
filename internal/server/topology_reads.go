@@ -4,11 +4,70 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/graph"
 )
+
+type topologyReader struct {
+	caller         CallerPrincipal
+	tenant, minZed string
+}
+
+func (s *State) topologyRead(ctx context.Context, h http.Header, tenant string, consistency *v1.ReadConsistency) (topologyReader, error) {
+	caller, err := s.AuthenticateRequest(ctx, h)
+	if err != nil {
+		return topologyReader{}, err
+	}
+	minZed, err := EnforceReadConsistency(ctx, s, h, consistency)
+	if err != nil {
+		return topologyReader{}, err
+	}
+	tenant = s.ResolveTenantIDContext(ctx, tenant)
+	if err := s.CheckPermissionContext(ctx, caller, tenant, PermReadOperational, false, minZed); err != nil {
+		return topologyReader{}, err
+	}
+	return topologyReader{caller: caller, tenant: tenant, minZed: minZed}, nil
+}
+
+type traversalScope struct {
+	topologyReader
+	root    string
+	visible map[string]bool
+}
+
+// Only a traversal needs the caller's other tenants. Use the same
+// consistency boundary for every permission in the path.
+func (s *State) topologyTraversal(ctx context.Context, h http.Header, tenant string, consistency *v1.ReadConsistency) (traversalScope, error) {
+	read, err := s.topologyRead(ctx, h, tenant, consistency)
+	if err != nil {
+		return traversalScope{}, err
+	}
+	visible, err := s.AuthorizedTenantMapContext(ctx, read.caller, PermReadOperational, false, read.minZed)
+	if err != nil {
+		return traversalScope{}, err
+	}
+	if !visible[read.tenant] {
+		return traversalScope{}, connect.NewError(connect.CodePermissionDenied, errors.New("target tenant is outside this scope"))
+	}
+	_, root := s.ProviderIDs()
+	return traversalScope{topologyReader: read, root: root, visible: visible}, nil
+}
+
+func traversalOrigin(raw string, depth int32) (string, error) {
+	uri := strings.TrimSpace(raw)
+	if uri == "" {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("supply a starting SID URI"))
+	}
+	if depth < 0 || depth > graph.MaxTraversalDepth {
+		return "", connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("traversal depth must be between 0 and %d", graph.MaxTraversalDepth))
+	}
+	return uri, nil
+}
 
 // Neo4j stores canonical nodes only. Look up the current mapping in the
 // tenant's authoritative store before entering a projected traversal.

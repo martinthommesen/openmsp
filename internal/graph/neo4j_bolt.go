@@ -129,10 +129,9 @@ func BuildCompleteNodePropertyMap(jetstreamSeq uint64, a Assertion) (map[string]
 	props["environment"] = strings.ToLower(strOrDefault(a.Attributes["environment"], "production"))
 	props["business_criticality"] = strings.ToLower(strOrDefault(a.Attributes["business_criticality"], "high"))
 	props["require_client_prod_cosign"] = boolOrFalse(a.Attributes["require_client_prod_cosign"])
-	if _, hasOccurred := props["occurred_at_epoch_ms"]; !hasOccurred {
-		props["occurred_at_epoch_ms"] = now.UnixMilli()
-	} else {
-		props["occurred_at_epoch_ms"] = int64OrDefault(props["occurred_at_epoch_ms"], now.UnixMilli())
+	props["last_observed_epoch_ms"] = now.UnixMilli()
+	if a.SubjectLayer == "change_event" {
+		props["occurred_at_epoch_ms"] = eventTimeMS(sanitized, now)
 	}
 	return props, staleAfterMS
 }
@@ -215,9 +214,9 @@ RETURN
   size([svc IN all_cfs_impacts WHERE NOT (svc.tenant_id IN $authorized_tenant_ids) AND svc.vip_subscriber = true]) AS redacted_vip_cfs_count`
 }
 
-var staticChangeCorrelationByHop = func() [7]string {
-	var arr [7]string
-	for hops := 1; hops <= 6; hops++ {
+var staticChangeCorrelationByHop = func() [MaxTraversalDepth + 1]string {
+	var arr [MaxTraversalDepth + 1]string
+	for hops := 1; hops <= MaxTraversalDepth; hops++ {
 		arr[hops] = fmt.Sprintf(`MATCH (origin:SidNode {tenant_id: $origin_tenant_id, sid_uri: $alarmed_resource_uri})
 WHERE coalesce(origin.active, true) = true
 MATCH depPath = (origin)-[:DEPENDS_ON|REALIZED_BY*0..%d]-(dep:SidNode)
@@ -228,12 +227,13 @@ WHERE coalesce(chg.active, true) = true
   AND coalesce(chg.occurred_at_epoch_ms, 0) >= $window_start_epoch_ms
   AND coalesce(chg.occurred_at_epoch_ms, 0) <= $window_end_epoch_ms
 OPTIONAL MATCH (chg)-[:AUTHORED_BY {active: true}]->(author:Identity {tenant_id: dep.tenant_id})
+WHERE coalesce(author.active, true) = true
 WITH
   chg,
   collect(DISTINCT dep.sid_uri) AS modified_node_uris,
   any(d IN collect(DISTINCT dep) WHERE coalesce(d.stale_after_epoch_ms, 0) <= $now_epoch_ms) AS any_modified_node_stale,
   min(length(depPath)) AS min_dependency_hops,
-  head([a IN collect(DISTINCT author.sid_uri) WHERE a IS NOT NULL]) AS author_identity_uri
+  min(author.sid_uri) AS author_identity_uri
 RETURN
   chg.tenant_id AS change_tenant_id,
   chg.sid_uri AS change_uri,
@@ -246,15 +246,15 @@ RETURN
   any_modified_node_stale,
   min_dependency_hops AS dependency_hops_from_alarm,
   coalesce(author_identity_uri, coalesce(chg.author_uri, '')) AS author_identity_uri
-ORDER BY dependency_hops_from_alarm ASC, occurred_at_epoch_ms DESC
-LIMIT 15`, hops)
+ORDER BY dependency_hops_from_alarm ASC, occurred_at_epoch_ms DESC, change_tenant_id ASC, change_uri ASC
+LIMIT %d`, hops, maxCorrelatedChanges)
 	}
 	return arr
 }()
 
-var staticSubgraphRootCypherByDepth = func() [7]string {
-	var arr [7]string
-	for depth := 1; depth <= 6; depth++ {
+var staticSubgraphRootCypherByDepth = func() [MaxTraversalDepth + 1]string {
+	var arr [MaxTraversalDepth + 1]string
+	for depth := 1; depth <= MaxTraversalDepth; depth++ {
 		arr[depth] = fmt.Sprintf(`MATCH (root:SidNode {tenant_id: $tenant_id, sid_uri: $root_uri})
 WHERE coalesce(root.active, true) = true AND root.tenant_id IN $authorized_tenant_ids
 MATCH p = (root)-[*0..%d]-(n:SidNode)
@@ -267,10 +267,7 @@ RETURN collect(DISTINCT {tenant_id:n.tenant_id,sid_uri:n.sid_uri}) AS refs`, dep
 
 // BuildChangeCorrelationCypher returns one of 6 pre-compiled static `TEMPLATE C` queries (`maxHops` bounded to `1..6`).
 func BuildChangeCorrelationCypher(maxHops int) string {
-	if maxHops < 1 || maxHops > 6 {
-		maxHops = 4
-	}
-	return staticChangeCorrelationByHop[maxHops]
+	return staticChangeCorrelationByHop[traversalDepth(maxHops)]
 }
 
 func loadNeo4jTLSConfig(caFile string) (*tls.Config, error) {
@@ -670,6 +667,10 @@ func (p *Neo4jPodClient) ComputeBlastRadius(
 
 	var report BlastRadiusReport
 	foundURIs := toStringSlice(recordGet(rec, "found_target_uris"))
+	if authorizedTenants[targetTenantID] {
+		sort.Strings(foundURIs)
+		report.MatchedTargetURIs = foundURIs
+	}
 	report.RedactedSummary.UnresolvedTargetCount = max(0, len(dedupTargets)-len(foundURIs))
 	report.TargetIsStale = boolOrFalse(recordGet(rec, "target_is_stale"))
 	report.VisitedNodes = toNodeRefs(recordGet(rec, "visited_nodes"))
@@ -723,12 +724,7 @@ func (p *Neo4jPodClient) CorrelateRecentChanges(
 	if p.forcedOffline.Load() {
 		return nil, errors.New("neo4j pod forced offline")
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if lookback <= 0 {
-		lookback = 2 * time.Hour
-	}
+	window := changeWindow(now, lookback)
 	travList := make([]string, 0, len(traversableTenants))
 	for tid, ok := range traversableTenants {
 		if ok {
@@ -746,9 +742,9 @@ func (p *Neo4jPodClient) CorrelateRecentChanges(
 			"origin_tenant_id":       originTenantID,
 			"alarmed_resource_uri":   originURI,
 			"traversable_tenant_ids": travList,
-			"window_start_epoch_ms":  now.Add(-lookback).UnixMilli(),
-			"window_end_epoch_ms":    now.Add(time.Minute).UnixMilli(),
-			"now_epoch_ms":           now.UnixMilli(),
+			"window_start_epoch_ms":  window.start,
+			"window_end_epoch_ms":    window.end,
+			"now_epoch_ms":           window.now,
 		})
 		if rErr != nil {
 			return nil, rErr
@@ -785,7 +781,7 @@ func (p *Neo4jPodClient) CorrelateRecentChanges(
 
 func neo4jPropsToNodeSnapshot(props map[string]any) NodeSnapshot {
 	clean := SanitizeAttributes(props)
-	occMS := int64OrDefault(props["occurred_at_epoch_ms"], time.Now().UTC().UnixMilli())
+	observedMS := int64OrDefault(props["last_observed_epoch_ms"], 0)
 	return NodeSnapshot{
 		TenantID:                strOrDefault(props["tenant_id"], ""),
 		SidURI:                  strOrDefault(props["sid_uri"], ""),
@@ -799,7 +795,7 @@ func neo4jPropsToNodeSnapshot(props map[string]any) NodeSnapshot {
 		StaleAfterEpochMS:       int64OrDefault(props["stale_after_epoch_ms"], 0),
 		Active:                  true,
 		MergedProperties:        clean,
-		UpdatedAt:               time.UnixMilli(occMS).UTC(),
+		UpdatedAt:               time.UnixMilli(observedMS).UTC(),
 	}
 }
 
@@ -945,9 +941,7 @@ func (p *Neo4jPodClient) SubgraphFromRoot(ctx context.Context, tenantID, rootURI
 	if p.forcedOffline.Load() {
 		return nil, nil, errors.New("neo4j pod forced offline")
 	}
-	if maxDepth < 1 || maxDepth > 6 {
-		maxDepth = 4
-	}
+	maxDepth = traversalDepth(maxDepth)
 	authList := make([]string, 0, len(authorizedTenants))
 	for tid, ok := range authorizedTenants {
 		if ok {

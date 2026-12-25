@@ -51,7 +51,13 @@ Helm exposes one cluster-wide switch, `workerTs.connectors.gitops.kubernetes`. I
 
 Each graph node is identified by its tenant and SID together. Aliases resolve one hop in their own tenant before traversal. PostgreSQL serializes alias changes per tenant and checks every supplied revision and the final set of mappings before writing a batch. Every replacement or recreation assigns a new revision. See the [mapping cutover](../operations/stateful-services.md#topology-mappings-and-impact-checks).
 
+An edge can arrive before its endpoints. It stays in storage until its source withdraws it, but it participates in traversal only while both nodes are active. An edge alone cannot add a node to inventory or revive a retired service. `GetBlastRadius.matched_target_sid_uris` lists the distinct active canonical targets in the requested tenant. Use those SIDs to identify the selection even when the input was an alias. Unresolved targets contribute to the summary.
+
 Blast-radius traversal retains the minimum distance to a service and separately records whether any qualifying path crosses a stale node. A fresh short path cannot hide a stale alternative. Both Neo4j and the snapshot traversal carry tenant-qualified endpoints, including when projecting relationship details for the browser. Rooted subgraphs stop at the requested depth. A failed persistent read returns an error if the snapshot cannot be loaded.
+
+`CorrelateRecentChanges` follows active `DEPENDS_ON` and `REALIZED_BY` edges in either direction, including the starting node at distance zero. Each change must have an active `MODIFIED` edge to a node in the same tenant. An active `AUTHORED_BY` link to an identity in that tenant takes precedence over the `author_uri` attribute. If there are several, the first identity URI in lexical order wins. One event occupies one position even when it modified multiple nodes. The first 15 events are ordered by fewest hops, most recent occurrence, then tenant ID and change URI.
+
+Supply `occurred_at_epoch_ms` as an integer JSON number on a change event. The time must be in UTC years 1 through 9999. Omitting it uses the observation time, so include the actual event time when importing or refreshing historical changes. The inclusive window runs from the requested lookback (default two hours, maximum seven days) to one minute ahead of the server clock. The extra minute allows for clock skew. Change queries and rooted subgraphs default to four hops and accept depths up to six. See [graph snapshot upgrade](../operations/stateful-services.md#graph-observation-times).
 
 ---
 

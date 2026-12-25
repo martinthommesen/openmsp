@@ -104,6 +104,13 @@ func (a *Assertion) Prepare() error {
 			return fmt.Errorf("%w: a node cannot specify an edge", ErrInvalidAssertion)
 		}
 		a.ObjectTenantID = ""
+		if a.SubjectLayer == "change_event" && a.Kind == "node_upsert" {
+			if raw, provided := a.Attributes["occurred_at_epoch_ms"]; provided {
+				if _, valid := epochMillis(raw); !valid {
+					return fmt.Errorf("%w: occurred_at_epoch_ms must be an integer UTC millisecond timestamp in years 1–9999", ErrInvalidAssertion)
+				}
+			}
+		}
 	case "edge_upsert", "edge_retire":
 		if !allowedPredicates[a.Predicate] || a.ObjectURI == "" || strings.Contains(a.ObjectURI, "|") || strings.Contains(a.ObjectTenantID, "|") || allowedSidLabels[a.ObjectLayer] == "" {
 			return fmt.Errorf("%w: an edge requires a supported predicate, object URI and layer", ErrInvalidAssertion)
@@ -321,10 +328,8 @@ func (e *Engine) storeSnapshotLocked(a Assertion, sources map[string]SourceContr
 		e.nodes[nodeKey(a.TenantID, a.SubjectURI)] = &n
 		return
 	}
-	if !a.Retires() {
-		e.ensureStubNodeLocked(a.TenantID, a.SubjectURI, a.SubjectLayer, a.SubjectSubtype, a.StaleAfterEpochMS, a.Now)
-		e.ensureStubNodeLocked(a.ObjectTenantID, a.ObjectURI, a.ObjectLayer, "StubEntity", a.StaleAfterEpochMS, a.Now)
-	}
+	// Store edges independently. Traversal can use them once both endpoints
+	// have active assertions, regardless of ingestion or restore order.
 	ek := a.edgeKey()
 	e.edgeSources[ek] = sources
 	e.edges[ek] = &EdgeSnapshot{

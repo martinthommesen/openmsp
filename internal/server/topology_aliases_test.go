@@ -77,7 +77,7 @@ func checkTopologyAliases(t *testing.T, srv *httptest.Server, opt connect.Client
 		t.Fatalf("accepted blank target: %v", err)
 	}
 	data, err := blast(" "+uri, uri, initial.CanonicalSidUri)
-	if err != nil || data.GetRedactedSummary().GetUnresolvedTargetCount() != 1 {
+	if err != nil || data.GetRedactedSummary().GetUnresolvedTargetCount() != 1 || len(data.GetMatchedTargetSidUris()) != 0 {
 		t.Fatalf("expected one distinct missing target: %v %v", data, err)
 	}
 	_, err = c.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{
@@ -91,8 +91,8 @@ func checkTopologyAliases(t *testing.T, srv *httptest.Server, opt connect.Client
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err = blast(uri)
-	if err != nil || data.TargetIsStale != fallback || data.GetRedactedSummary().GetUnresolvedTargetCount() != 0 || len(data.SubgraphNodes) != 1 || data.SubgraphNodes[0].SidUri != initial.CanonicalSidUri {
+	data, err = blast(uri, initial.CanonicalSidUri, "\t"+uri+" ")
+	if err != nil || data.TargetIsStale != fallback || data.GetRedactedSummary().GetUnresolvedTargetCount() != 0 || len(data.MatchedTargetSidUris) != 1 || data.MatchedTargetSidUris[0] != initial.CanonicalSidUri || len(data.SubgraphNodes) != 1 || data.SubgraphNodes[0].SidUri != initial.CanonicalSidUri {
 		t.Fatalf("wrong impact or snapshot freshness: %v %v", data, err)
 	}
 	ready := make(chan struct{})

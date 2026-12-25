@@ -3,12 +3,14 @@ package integration
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/server"
 )
@@ -49,7 +51,7 @@ func seedGraphCollision(t *testing.T, ctx context.Context, client openmspv1conne
 				return err
 			}
 			m := res.Msg
-			if len(m.SubgraphNodes) != 3 || len(m.SubgraphEdges) != 3 || len(m.AuthorizedImpactedServices) != 1 {
+			if !slices.Equal(m.MatchedTargetSidUris, []string{origin}) || len(m.SubgraphNodes) != 3 || len(m.SubgraphEdges) != 3 || len(m.AuthorizedImpactedServices) != 1 {
 				return fmt.Errorf("impact includes %d nodes %d edges and %d services", len(m.SubgraphNodes), len(m.SubgraphEdges), len(m.AuthorizedImpactedServices))
 			}
 			svc := m.AuthorizedImpactedServices[0]
@@ -112,4 +114,75 @@ func waitProjectedChange(t *testing.T, ctx context.Context, state *server.State,
 		}
 		return fmt.Errorf("no matching change for %s", resource)
 	})
+}
+
+// Compare a live projection with a cold projection and the fallback RPC.
+// Query the Bolt pods directly so a silent fallback cannot mask divergence.
+func seedChangeHistory(t *testing.T, ctx context.Context, client openmspv1connect.TopologyServiceClient) func(context.Context, *graph.Neo4jPodClient) error {
+	t.Helper()
+	tenant := id.DemoTenantOsloLogisticsID
+	const resource = v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE
+	const change = v1.SidEntityLayer_SID_ENTITY_LAYER_CHANGE_EVENT
+	const identity = v1.SidEntityLayer_SID_ENTITY_LAYER_IDENTITY
+	const root = "sid:resource:deploy:api"
+	const worker = "sid:resource:deploy:worker"
+	const first = "sid:change:deploy:1"
+	const second = "sid:change:deploy:2"
+	const author = "sid:identity:deploy:builder"
+	const retired = "sid:identity:deploy:absent"
+	at := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Millisecond)
+	var batch []*v1.GraphAssertionInput
+	node := func(layer v1.SidEntityLayer, uri, attrs string) {
+		batch = append(batch, &v1.GraphAssertionInput{SubjectUri: uri, SubjectLayer: layer, AssertionKind: v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT, AttributesJson: attrs})
+	}
+	edge := func(src v1.SidEntityLayer, uri, rel string, dst v1.SidEntityLayer, target string) {
+		batch = append(batch, &v1.GraphAssertionInput{SubjectUri: uri, SubjectLayer: src, AssertionKind: v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT, Predicate: rel, ObjectLayer: dst, ObjectUri: target})
+	}
+	node(resource, root, "")
+	node(resource, worker, "")
+	edge(resource, root, "DEPENDS_ON", resource, worker)
+	node(identity, author, "")
+	node(identity, retired, "")
+	for _, uri := range []string{second, first, "sid:change:deploy:0"} {
+		ts := at
+		if uri == "sid:change:deploy:0" {
+			ts = at.Add(-24 * time.Hour)
+		}
+		node(change, uri, fmt.Sprintf(`{"occurred_at_epoch_ms":%d,"author_uri":"fallback"}`, ts.UnixMilli()))
+		edge(change, uri, "MODIFIED", resource, worker)
+		edge(change, uri, "MODIFIED", resource, root)
+	}
+	edge(change, first, "AUTHORED_BY", identity, retired)
+	edge(change, first, "AUTHORED_BY", identity, author)
+	batch = append(batch, &v1.GraphAssertionInput{SubjectUri: retired, SubjectLayer: identity, AssertionKind: v1.AssertionKind_ASSERTION_KIND_NODE_RETIRE})
+	if _, err := client.IngestAssertions(ctx, connect.NewRequest(&v1.IngestAssertionsRequest{TenantId: tenant, IdempotencyKey: id.NewV7(), Assertions: batch})); err != nil {
+		t.Fatal(err)
+	}
+	return func(ctx context.Context, pod *graph.Neo4jPodClient) error {
+		if pod != nil {
+			events, err := pod.CorrelateRecentChanges(ctx, tenant, root, map[string]bool{tenant: true}, time.Hour, 1, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			if len(events) != 2 || events[0].ChangeURI != first || events[1].ChangeURI != second || events[0].AuthorIdentityURI != author || events[1].AuthorIdentityURI != "fallback" || !events[0].OccurredAt.Equal(at) || events[0].MinDependencyHops != 0 || !slices.Equal(events[0].ModifiedNodeURIs, []string{root, worker}) {
+				return fmt.Errorf("pod %d change history: %+v", pod.Ordinal, events)
+			}
+		}
+		gone, err := client.GetBlastRadius(ctx, connect.NewRequest(&v1.GetBlastRadiusRequest{TargetTenantId: tenant, TargetSidUris: []string{retired}}))
+		if err != nil {
+			return err
+		}
+		if gone.Msg.GetRedactedSummary().GetUnresolvedTargetCount() != 1 || len(gone.Msg.MatchedTargetSidUris) != 0 || len(gone.Msg.SubgraphNodes) != 0 {
+			return fmt.Errorf("retired identity reappeared via edge: %+v", gone.Msg)
+		}
+		res, err := client.CorrelateRecentChanges(ctx, connect.NewRequest(&v1.CorrelateRecentChangesRequest{TenantId: tenant, OriginSidUri: root, LookbackSeconds: 3600, MaxHops: 1}))
+		if err != nil {
+			return err
+		}
+		events := res.Msg.Changes
+		if len(events) != 2 || events[0].ChangeUri != first || events[1].ChangeUri != second || events[0].AuthorIdentityUri != author || events[1].AuthorIdentityUri != "fallback" || !events[0].OccurredAt.AsTime().Equal(at) || events[0].DependencyHopsFromOrigin != 0 || !slices.Equal(events[0].ModifiedNodeUris, []string{root, worker}) {
+			return fmt.Errorf("RPC change history: %+v", events)
+		}
+		return nil
+	}
 }

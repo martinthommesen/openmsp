@@ -82,21 +82,13 @@ ON (a.tenant_id, a.alarm_state, a.perceived_severity);
 
 // -----------------------------------------------------------------------------
 // TEMPLATE A2: Out-of-Order-Safe Cross-Tenant Edge Projection (Example: `:REALIZED_BY`)
-// Stub-MERGEs `src` and `dst` `:SidNode` endpoints (`last_jetstream_seq = 0`) so
-// edges arriving before node discovery are never dropped!
+// Pending endpoints stay inactive until a node assertion arrives. See
+// BuildEdgeProjectionCypher for the executable version.
 // -----------------------------------------------------------------------------
 // MERGE (src:SidNode {tenant_id: $subject_tenant_id, sid_uri: $subject_uri})
-// ON CREATE SET
-//   src.last_jetstream_seq = 0,
-//   src.active = true,
-//   src.freshness_policy = 'connector_heartbeat_ttl',
-//   src.stale_after_epoch_ms = $stale_after_epoch_ms
+// ON CREATE SET src.last_jetstream_seq = 0, src.active = false
 // MERGE (dst:SidNode {tenant_id: $object_tenant_id, sid_uri: $object_uri})
-// ON CREATE SET
-//   dst.last_jetstream_seq = 0,
-//   dst.active = true,
-//   dst.freshness_policy = 'connector_heartbeat_ttl',
-//   dst.stale_after_epoch_ms = $stale_after_epoch_ms
+// ON CREATE SET dst.last_jetstream_seq = 0, dst.active = false
 // MERGE (src)-[r:REALIZED_BY {
 //   subject_tenant_id: $subject_tenant_id,
 //   object_tenant_id: $object_tenant_id
@@ -196,39 +188,6 @@ ON (a.tenant_id, a.alarm_state, a.perceived_severity);
 // (Note: Go reads `size(redacted_unique_tenants)` as `redacted_tenant_count` — zero APOC dependency!)
 
 // -----------------------------------------------------------------------------
-// TEMPLATE C: Commit-Grouped, Parent/Child-Aware GitOps Root-Cause Correlation
-// Traverses both downstream `:DEPENDS_ON` and bidirectional `:REALIZED_BY`
-// (so a crashing Pod correlates up to its parent ArgoCD Deployment!) and groups
-// by `ChangeEvent` so multi-resource OpenTofu/Git commits take 1 ranked slot.
-// Go selects static hop bound `1..6` based on `CorrelateRecentChangesRequest.max_hops`.
-// -----------------------------------------------------------------------------
-// MATCH (origin:SidNode {tenant_id: $origin_tenant_id, sid_uri: $alarmed_resource_uri})
-// WHERE coalesce(origin.active, true) = true
-// MATCH depPath = (origin)-[:DEPENDS_ON|REALIZED_BY*0..4]-(dep:SidNode)
-// WHERE ALL(n IN nodes(depPath) WHERE n.tenant_id IN $traversable_tenant_ids AND coalesce(n.active, true) = true)
-//   AND ALL(rel IN relationships(depPath) WHERE coalesce(rel.active, true) = true)
-// MATCH (chg:ChangeEvent {tenant_id: dep.tenant_id})-[mod:MODIFIED {active: true}]->(dep)
-// WHERE coalesce(chg.active, true) = true
-//   AND chg.occurred_at_epoch_ms >= $window_start_epoch_ms
-//   AND chg.occurred_at_epoch_ms <= $now_epoch_ms
-// OPTIONAL MATCH (chg)-[:AUTHORED_BY {active: true}]->(author:Identity {tenant_id: dep.tenant_id})
-// WITH
-//   chg,
-//   collect(DISTINCT dep.sid_uri) AS modified_node_uris,
-//   any(d IN collect(DISTINCT dep) WHERE d.stale_after_epoch_ms <= $now_epoch_ms) AS any_modified_node_stale,
-//   min(length(depPath)) AS min_dependency_hops,
-//   head([a IN collect(DISTINCT author.sid_uri) WHERE a IS NOT NULL]) AS author_identity_uri
-// RETURN
-//   chg.tenant_id AS change_tenant_id,
-//   chg.sid_uri AS change_uri,
-//   chg.subtype AS change_kind,
-//   chg.external_ref AS commit_or_run_id,
-//   chg.repo_url AS repo_url,
-//   chg.rollback_ref AS rollback_target,
-//   chg.occurred_at_epoch_ms AS occurred_at_epoch_ms,
-//   modified_node_uris,
-//   any_modified_node_stale,
-//   min_dependency_hops AS dependency_hops_from_alarm,
-//   author_identity_uri
-// ORDER BY dependency_hops_from_alarm ASC, chg.occurred_at_epoch_ms DESC
-// LIMIT 15;
+// TEMPLATE C groups recent changes across DEPENDS_ON and REALIZED_BY paths.
+// See BuildChangeCorrelationCypher in internal/graph/neo4j_bolt.go for the
+// executable queries and the ChangeEvent index above for the time range.

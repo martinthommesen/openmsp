@@ -503,6 +503,30 @@ In **Topology**, select a tenant and inspect a node or enter a complete URI. The
 
 To change a mapping, list the aliases and supply the observed `revision` with the replacement. Omit the revision on create. Delete with `expected_revision`. Each write needs its own `idempotency_key`. Retry a lost reply with the same body and key. After a conflict, re-read the mapping and review the new destination before submitting a fresh command. Deleting an alias leaves the node and its recorded assertions in place.
 
+### Graph observation times
+
+Migration 056 changes the stored observation clock to milliseconds for nodes and edges. Back up the database and graph projections before upgrading. Preserve the original export until verification is complete.
+
+1. Pause discovery, direct assertions and topology edits. Drain the WAL relay and graph projectors. Check change-event contributions in all tenants, including contributions with lower priority. The query below should return no rows. For each result, confirm the occurrence with its source and correct or withdraw the contribution through its owner before upgrading.
+2. Stop the old kernel and projectors. Apply migration 056 and deploy the kernel, RPC clients and web app together. The migration preserves existing whole-second observations and event attributes. Missing fractional seconds cannot be recovered. The new kernel rejects blank targets, unsupported layers, negative lookbacks and depths, lookbacks over seven days and depths over six.
+3. Bring up empty Neo4j projections using the existing PostgreSQL snapshots as the source. Run the projectors and wait for `neo4j_projector_cold_seed_complete` on each pod. Verify the epoch and position on each pod against the current graph watermark. Keep the prior projections offline. They contain neither the new observation clock nor the current rules for pending endpoints.
+4. Check an alias and its canonical SID with `GetBlastRadius`. Both should return the same matched URI. Compare `CorrelateRecentChanges` against a recent deployment and an older deployment outside the lookback. Resume writes once the active and standby graphs agree.
+
+```sql
+SELECT g.tenant_id, g.sid_uri, source.key AS contribution
+FROM public.graph_snapshots g
+CROSS JOIN LATERAL jsonb_each(g.active_sources) AS source
+CROSS JOIN LATERAL (
+  SELECT source.value->'attributes'->'occurred_at_epoch_ms' AS ms
+) AS event
+WHERE NOT g.is_edge AND g.sid_layer = 'change_event'
+  AND event.ms IS NOT NULL
+  AND CASE WHEN jsonb_typeof(event.ms) = 'number'
+           THEN event.ms::numeric <> trunc(event.ms::numeric)
+             OR event.ms::numeric NOT BETWEEN -62135596800000 AND 253402300799999
+           ELSE true END;
+```
+
 ## Connector refresh
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.

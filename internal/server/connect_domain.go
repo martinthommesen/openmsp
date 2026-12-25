@@ -263,30 +263,26 @@ func edgeSnapToProto(e graph.EdgeSnapshot) *v1.SidGraphEdge {
 }
 
 func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v1.GetNodeRequest]) (*connect.Response[v1.GetNodeResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.topologyRead(ctx, req.Header(), req.Msg.TenantId, req.Msg.Consistency)
 	if err != nil {
 		return nil, err
 	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
-		return nil, err
+	uri := strings.TrimSpace(req.Msg.SidUri)
+	if uri == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("supply a SID URI"))
 	}
 	now := time.Now().UTC()
 	var snap graph.NodeSnapshot
 	var ok bool
 	if s.State.PGStore != nil {
 		provider, _ := s.State.ProviderIDs()
-		sess := sessionFromAuthMap(caller, map[string]bool{tenantID: true}, provider, "")
-		snap, ok, err = s.State.PGStore.GetGraphNode(ctx, sess, tenantID, req.Msg.SidUri)
+		sess := sessionFromAuthMap(scope.caller, map[string]bool{scope.tenant: true}, provider, "")
+		snap, ok, err = s.State.PGStore.GetGraphNode(ctx, sess, scope.tenant, uri)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, err)
 		}
 	} else {
-		snap, ok = s.State.Graph.GetNode(tenantID, strings.TrimSpace(req.Msg.SidUri))
+		snap, ok = s.State.Graph.GetNode(scope.tenant, uri)
 	}
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("SID node %q not found", req.Msg.SidUri))
@@ -298,22 +294,18 @@ func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v
 }
 
 func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request[v1.ListNodesRequest]) (*connect.Response[v1.ListNodesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.topologyRead(ctx, req.Header(), req.Msg.TenantId, req.Msg.Consistency)
 	if err != nil {
 		return nil, err
 	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
-		return nil, err
+	layer := sidLayerToString(req.Msg.SidLayer)
+	if req.Msg.SidLayer != 0 && layer == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unsupported SID layer"))
 	}
 	now := time.Now().UTC()
 	provider, _ := s.State.ProviderIDs()
-	sess := sessionFromAuthMap(caller, map[string]bool{tenantID: true}, provider, "")
-	snaps, err := s.State.inventoryNodes(ctx, sess, graph.NodeFilter{Layer: sidLayerToString(req.Msg.SidLayer), Subtype: strings.TrimSpace(req.Msg.Subtype)})
+	sess := sessionFromAuthMap(scope.caller, map[string]bool{scope.tenant: true}, provider, "")
+	snaps, err := s.State.inventoryNodes(ctx, sess, graph.NodeFilter{Layer: layer, Subtype: strings.TrimSpace(req.Msg.Subtype)})
 	if err != nil {
 		return nil, err
 	}
@@ -363,53 +355,47 @@ func blastSummaryToProto(r graph.RedactedBlastSummary) *v1.AnonymizedBlastRadius
 	}
 }
 
+func subgraphToProto(nodes []graph.NodeSnapshot, edges []graph.EdgeSnapshot, now time.Time) ([]*v1.SidGraphNode, []*v1.SidGraphEdge) {
+	pNodes := make([]*v1.SidGraphNode, len(nodes))
+	for i, n := range nodes {
+		pNodes[i] = nodeSnapToProto(n, now)
+	}
+	pEdges := make([]*v1.SidGraphEdge, len(edges))
+	for i, e := range edges {
+		pEdges[i] = edgeSnapToProto(e)
+	}
+	return pNodes, pEdges
+}
+
 func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Request[v1.GetBlastRadiusRequest]) (*connect.Response[v1.GetBlastRadiusResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.topologyTraversal(ctx, req.Header(), req.Msg.TargetTenantId, req.Msg.Consistency)
 	if err != nil {
 		return nil, err
-	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
 	}
 	if len(req.Msg.TargetSidUris) == 0 {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("supply at least one target URI"))
 	}
-	for _, target := range req.Msg.TargetSidUris {
-		if strings.TrimSpace(target) == "" {
+	targets := make([]string, len(req.Msg.TargetSidUris))
+	for i, raw := range req.Msg.TargetSidUris {
+		targets[i] = strings.TrimSpace(raw)
+		if targets[i] == "" {
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("target URIs must not be blank"))
 		}
 	}
-	targetTenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TargetTenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, targetTenantID, PermReadOperational, false, minZed); err != nil {
-		return nil, err
-	}
-	authTenants, err := s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, minZed)
-	if err != nil {
-		return nil, err
-	}
-	_, rootInfraID := s.State.ProviderIDs()
-
 	now := time.Now().UTC()
-	report, err := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, targetTenantID, req.Msg.TargetSidUris, authTenants, now)
+	report, err := s.State.ComputeBlastRadiusContext(ctx, scope.caller, scope.root, scope.tenant, targets, scope.visible, now)
 	if err != nil {
 		return nil, err
 	}
-	subNodes, subEdges, err := s.State.BlastSubgraphContext(ctx, caller, rootInfraID, authTenants, report.VisitedNodes, now)
+	subNodes, subEdges, err := s.State.BlastSubgraphContext(ctx, scope.caller, scope.root, scope.visible, report.VisitedNodes, now)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not load the impact graph"))
 	}
 
-	var pNodes []*v1.SidGraphNode
-	for _, n := range subNodes {
-		pNodes = append(pNodes, nodeSnapToProto(n, now))
-	}
-	var pEdges []*v1.SidGraphEdge
-	for _, e := range subEdges {
-		pEdges = append(pEdges, edgeSnapToProto(e))
-	}
+	pNodes, pEdges := subgraphToProto(subNodes, subEdges, now)
 
 	return connect.NewResponse(&v1.GetBlastRadiusResponse{
+		MatchedTargetSidUris:       report.MatchedTargetURIs,
 		TargetIsStale:              report.TargetIsStale,
 		AuthorizedImpactedServices: impactedServicesToProto(report.AuthorizedImpacted),
 		RedactedSummary:            blastSummaryToProto(report.RedactedSummary),
@@ -420,28 +406,19 @@ func (s *ControlPlaneServer) GetBlastRadius(ctx context.Context, req *connect.Re
 }
 
 func (s *ControlPlaneServer) CorrelateRecentChanges(ctx context.Context, req *connect.Request[v1.CorrelateRecentChangesRequest]) (*connect.Response[v1.CorrelateRecentChangesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.topologyTraversal(ctx, req.Header(), req.Msg.TenantId, req.Msg.Consistency)
 	if err != nil {
 		return nil, err
 	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
-		return nil, err
-	}
-	authTenants, err := s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, minZed)
+	origin, err := traversalOrigin(req.Msg.OriginSidUri, req.Msg.MaxHops)
 	if err != nil {
 		return nil, err
 	}
-	_, rootInfraID := s.State.ProviderIDs()
 	lookback := time.Duration(req.Msg.LookbackSeconds) * time.Second
-	if lookback <= 0 || lookback > 7*24*time.Hour {
-		lookback = 2 * time.Hour
+	if lookback < 0 || lookback > graph.MaxChangeLookback {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("lookback_seconds must be between 0 and 604800"))
 	}
-	changes, err := s.State.CorrelateRecentChangesContext(ctx, caller, rootInfraID, tenantID, req.Msg.OriginSidUri, authTenants, lookback, int(req.Msg.MaxHops), time.Now().UTC())
+	changes, err := s.State.CorrelateRecentChangesContext(ctx, scope.caller, scope.root, scope.tenant, origin, scope.visible, lookback, int(req.Msg.MaxHops), time.Now().UTC())
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not load the recent changes"))
 	}
@@ -465,36 +442,20 @@ func (s *ControlPlaneServer) CorrelateRecentChanges(ctx context.Context, req *co
 }
 
 func (s *ControlPlaneServer) GetServiceSubgraph(ctx context.Context, req *connect.Request[v1.GetServiceSubgraphRequest]) (*connect.Response[v1.GetServiceSubgraphResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
+	scope, err := s.State.topologyTraversal(ctx, req.Header(), req.Msg.TenantId, req.Msg.Consistency)
 	if err != nil {
 		return nil, err
 	}
-	minZed, cErr := EnforceReadConsistency(ctx, s.State, req.Header(), req.Msg.Consistency)
-	if cErr != nil {
-		return nil, cErr
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false, minZed); err != nil {
-		return nil, err
-	}
-	authTenants, err := s.State.AuthorizedTenantMapContext(ctx, caller, PermReadOperational, false, minZed)
+	root, err := traversalOrigin(req.Msg.RootSidUri, req.Msg.MaxDepth)
 	if err != nil {
 		return nil, err
 	}
-	_, rootInfraID := s.State.ProviderIDs()
 	now := time.Now().UTC()
-	nodes, edges, err := s.State.SubgraphFromRootContext(ctx, caller, rootInfraID, tenantID, req.Msg.RootSidUri, authTenants, int(req.Msg.MaxDepth), now)
+	nodes, edges, err := s.State.SubgraphFromRootContext(ctx, scope.caller, scope.root, scope.tenant, root, scope.visible, int(req.Msg.MaxDepth), now)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not load the service graph"))
 	}
-	var pNodes []*v1.SidGraphNode
-	for _, n := range nodes {
-		pNodes = append(pNodes, nodeSnapToProto(n, now))
-	}
-	var pEdges []*v1.SidGraphEdge
-	for _, e := range edges {
-		pEdges = append(pEdges, edgeSnapToProto(e))
-	}
+	pNodes, pEdges := subgraphToProto(nodes, edges, now)
 	return connect.NewResponse(&v1.GetServiceSubgraphResponse{
 		Nodes:       pNodes,
 		Edges:       pEdges,

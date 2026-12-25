@@ -61,3 +61,26 @@ func TestGraphRestoresOriginalDeadlinesAndIndependentAttributes(t *testing.T) {
 	}
 	t.Fatal("missing cold projection")
 }
+
+func TestGraphSnapshotKeepsObservationMilliseconds(t *testing.T) {
+	store, _, tenant, _, sess := openHardeningTestStore(t)
+	observed := time.Date(2026, 12, 15, 12, 4, 23, 876543210, time.UTC)
+	resource := "sid:resource:meter:" + id.NewV7()
+	change := "sid:change:" + id.NewV7()
+	_, err := store.AssertTopologyBatch(t.Context(), sess, []graph.Assertion{
+		{TenantID: tenant, Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: resource, Now: observed},
+		{TenantID: tenant, Kind: "node_upsert", SubjectLayer: "change_event", SubjectURI: change, Now: observed},
+		{TenantID: tenant, Kind: "edge_upsert", SubjectLayer: "change_event", SubjectURI: change, Predicate: "MODIFIED", ObjectLayer: "resource", ObjectURI: resource, Now: observed},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, ok, err := store.GetGraphNode(t.Context(), sess, tenant, change)
+	if err != nil || !ok || n.UpdatedAt.UnixMilli() != observed.UnixMilli() {
+		t.Fatalf("inventory observation: %v %t %v", n.UpdatedAt, ok, err)
+	}
+	changes, err := store.CorrelateFallbackRecentChanges(t.Context(), sess, "", tenant, resource, time.Hour, 1, observed.Add(time.Hour))
+	if err != nil || len(changes) != 1 || changes[0].OccurredAt.UnixMilli() != observed.UnixMilli() {
+		t.Fatalf("exact inclusive window lost change: %+v %v", changes, err)
+	}
+}

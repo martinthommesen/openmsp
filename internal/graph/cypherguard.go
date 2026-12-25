@@ -39,6 +39,7 @@ var reservedSystemKeys = map[string]bool{
 	"sid_layer":                  true,
 	"subtype":                    true,
 	"active":                     true,
+	"last_observed_epoch_ms":     true,
 	"last_jetstream_seq":         true,
 	"stale_after_epoch_ms":       true,
 	"freshness_policy":           true,
@@ -104,6 +105,7 @@ type NodeRef struct {
 }
 
 type BlastRadiusReport struct {
+	MatchedTargetURIs  []string
 	TargetIsStale      bool
 	AuthorizedImpacted []ImpactedService
 	RedactedSummary    RedactedBlastSummary
@@ -160,9 +162,9 @@ func BuildEdgeProjectionCypher(predicate string) (string, error) {
 		return "", fmt.Errorf("disallowed SID predicate %q", predicate)
 	}
 	return fmt.Sprintf(`MERGE (src:SidNode {tenant_id: $subject_tenant_id, sid_uri: $subject_uri})
-ON CREATE SET src.last_jetstream_seq = 0, src.active = true
+ON CREATE SET src.last_jetstream_seq = 0, src.active = false
 MERGE (dst:SidNode {tenant_id: $object_tenant_id, sid_uri: $object_uri})
-ON CREATE SET dst.last_jetstream_seq = 0, dst.active = true
+ON CREATE SET dst.last_jetstream_seq = 0, dst.active = false
 MERGE (src)-[r:%s {subject_tenant_id: $subject_tenant_id, object_tenant_id: $object_tenant_id}]->(dst)
 ON CREATE SET r.last_jetstream_seq = 0
 WITH r
@@ -202,28 +204,8 @@ func nodeKey(tenantID, uri string) string {
 	return tenantID + "|" + uri
 }
 
-func (e *Engine) ensureStubNodeLocked(tenantID, uri, layer, subtype string, staleAfter int64, now time.Time) {
-	nk := nodeKey(tenantID, uri)
-	if _, exists := e.nodes[nk]; exists {
-		return
-	}
-	if _, ok := allowedSidLabels[layer]; !ok {
-		layer = "resource"
-	}
-	e.nodes[nk] = &NodeSnapshot{
-		TenantID:          tenantID,
-		SidURI:            uri,
-		SidLayer:          layer,
-		Subtype:           subtype,
-		DisplayName:       uri,
-		Environment:       "production",
-		FreshnessPolicy:   "connector_heartbeat_ttl",
-		StaleAfterEpochMS: staleAfter,
-		Active:            true,
-		MergedProperties:  make(map[string]any),
-		ActiveSources:     make(map[string]SourceContribution),
-		UpdatedAt:         now,
-	}
+func activeLayer(n *NodeSnapshot, layer string) bool {
+	return n != nil && n.Active && n.SidLayer == layer
 }
 
 func strOrDefault(v any, def string) string {
@@ -365,6 +347,9 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 			report.RedactedSummary.UnresolvedTargetCount++
 			continue
 		}
+		if authorizedTenants[targetTenantID] {
+			report.MatchedTargetURIs = append(report.MatchedTargetURIs, resolved)
+		}
 		tStale := targetNode.StaleAfterEpochMS <= nowMS
 		if tStale {
 			report.TargetIsStale = true
@@ -446,10 +431,11 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 		} else {
 			redactedTenants[acc.node.TenantID] = true
 			report.RedactedSummary.RedactedTotalCFSCount++
-			if svc.Environment == "production" || svc.Environment == "prod" || svc.Environment == "live" {
+			production := svc.Environment == "production" || svc.Environment == "prod" || svc.Environment == "live"
+			if production {
 				report.RedactedSummary.RedactedProductionCFSCount++
 			}
-			if svc.SLATier == "platinum" || svc.SLATier == "gold" || (svc.SLATier == "unmapped" && svc.Environment == "production") {
+			if svc.SLATier == "platinum" || svc.SLATier == "gold" || (svc.SLATier == "unmapped" && production) {
 				report.RedactedSummary.RedactedPlatinumGoldCount++
 			}
 			if svc.VIPSubscriber {
@@ -465,16 +451,17 @@ func (e *Engine) ComputeBlastRadius(targetTenantID string, targetURIs []string, 
 	for u := range visitedSet {
 		report.VisitedNodes = append(report.VisitedNodes, u)
 	}
+	slices.Sort(report.MatchedTargetURIs)
 	sortRefs(report.VisitedNodes)
 	return report
 }
 
 func (e *Engine) cfsHasVIPSubscriberLocked(tenantID, cfsURI string) bool {
 	for _, edge := range e.edges {
-		if !edge.Active || edge.Predicate != "SUBSCRIBES_TO" || edge.ObjectTenantID != tenantID || edge.ObjectURI != cfsURI {
+		if !edge.Active || edge.Predicate != "SUBSCRIBES_TO" || edge.SubjectTenantID != tenantID || edge.ObjectTenantID != tenantID || edge.ObjectURI != cfsURI {
 			continue
 		}
-		if party, ok := e.nodes[nodeKey(edge.SubjectTenantID, edge.SubjectURI)]; ok && party.Active {
+		if party := e.nodes[nodeKey(tenantID, edge.SubjectURI)]; activeLayer(party, "party") {
 			if vip, ok := party.MergedProperties["is_vip"].(bool); ok && vip {
 				return true
 			}
@@ -488,10 +475,10 @@ func (e *Engine) cfsMaxSLATierLocked(tenantID, cfsURI string) string {
 	bestTier := "unmapped"
 	bestRank := 0
 	for _, edge := range e.edges {
-		if !edge.Active || edge.Predicate != "GOVERNED_BY" || edge.SubjectTenantID != tenantID || edge.SubjectURI != cfsURI {
+		if !edge.Active || edge.Predicate != "GOVERNED_BY" || edge.ObjectTenantID != tenantID || edge.SubjectTenantID != tenantID || edge.SubjectURI != cfsURI {
 			continue
 		}
-		if sla, ok := e.nodes[nodeKey(edge.ObjectTenantID, edge.ObjectURI)]; ok && sla.Active {
+		if sla := e.nodes[nodeKey(tenantID, edge.ObjectURI)]; activeLayer(sla, "agreement") {
 			tier := strings.ToLower(strOrDefault(sla.MergedProperties["tier_code"], ""))
 			if r := rank[tier]; r > bestRank {
 				bestRank = r
@@ -500,120 +487,6 @@ func (e *Engine) cfsMaxSLATierLocked(tenantID, cfsURI string) string {
 		}
 	}
 	return bestTier
-}
-
-// CorrelateRecentChanges implements `TEMPLATE C` (commit-grouped GitOps root-cause correlation).
-func (e *Engine) CorrelateRecentChanges(originTenantID, originURI string, traversableTenants map[string]bool, lookback time.Duration, maxHops int, now time.Time) []CorrelatedChange {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	if maxHops <= 0 || maxHops > 6 {
-		maxHops = 4
-	}
-	windowStart := now.Add(-lookback)
-
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-
-	resolvedOrigin := e.resolveURI(originTenantID, originURI)
-	startKey := nodeKey(originTenantID, resolvedOrigin)
-	if n, ok := e.nodes[startKey]; !ok || !n.Active {
-		return nil
-	}
-
-	// Bidirectional DEPENDS_ON / REALIZED_BY neighborhood within `traversableTenants`
-	adj := make(map[string][]string)
-	for _, edge := range e.edges {
-		if !edge.Active {
-			continue
-		}
-		if edge.Predicate == "DEPENDS_ON" || edge.Predicate == "REALIZED_BY" {
-			if traversableTenants[edge.SubjectTenantID] && traversableTenants[edge.ObjectTenantID] {
-				sk := nodeKey(edge.SubjectTenantID, edge.SubjectURI)
-				dk := nodeKey(edge.ObjectTenantID, edge.ObjectURI)
-				adj[sk] = append(adj[sk], dk)
-				adj[dk] = append(adj[dk], sk)
-			}
-		}
-	}
-
-	dist := map[string]int{startKey: 0}
-	queue := []string{startKey}
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		d := dist[curr]
-		if d >= maxHops {
-			continue
-		}
-		for _, nxt := range adj[curr] {
-			if n, ok := e.nodes[nxt]; ok && n.Active {
-				if _, seen := dist[nxt]; !seen {
-					dist[nxt] = d + 1
-					queue = append(queue, nxt)
-				}
-			}
-		}
-	}
-
-	byChange := make(map[string]*CorrelatedChange)
-	for _, edge := range e.edges {
-		if !edge.Active || edge.Predicate != "MODIFIED" {
-			continue
-		}
-		depKey := nodeKey(edge.ObjectTenantID, edge.ObjectURI)
-		hopDist, inNeighborhood := dist[depKey]
-		if !inNeighborhood {
-			continue
-		}
-		chgNode, ok := e.nodes[nodeKey(edge.SubjectTenantID, edge.SubjectURI)]
-		if !ok || !chgNode.Active || chgNode.SidLayer != "change_event" {
-			continue
-		}
-		occurred := chgNode.UpdatedAt
-		if occurred.Before(windowStart) || occurred.After(now.Add(time.Minute)) {
-			continue
-		}
-		ck := nodeKey(chgNode.TenantID, chgNode.SidURI)
-		cc, exists := byChange[ck]
-		if !exists {
-			cc = &CorrelatedChange{
-				ChangeTenantID:    chgNode.TenantID,
-				ChangeURI:         chgNode.SidURI,
-				ChangeKind:        chgNode.Subtype,
-				CommitOrRunID:     strOrDefault(chgNode.MergedProperties["external_ref"], chgNode.SidURI),
-				RepoURL:           strOrDefault(chgNode.MergedProperties["repo_url"], ""),
-				RollbackTarget:    strOrDefault(chgNode.MergedProperties["rollback_ref"], ""),
-				MinDependencyHops: hopDist,
-				AuthorIdentityURI: strOrDefault(chgNode.MergedProperties["author_uri"], ""),
-				OccurredAt:        occurred,
-			}
-			byChange[ck] = cc
-		}
-		cc.ModifiedNodeURIs = append(cc.ModifiedNodeURIs, edge.ObjectURI)
-		if hopDist < cc.MinDependencyHops {
-			cc.MinDependencyHops = hopDist
-		}
-		if depNode := e.nodes[depKey]; depNode != nil && depNode.StaleAfterEpochMS <= now.UnixMilli() {
-			cc.AnyModifiedStale = true
-		}
-	}
-
-	out := make([]CorrelatedChange, 0, len(byChange))
-	for _, c := range byChange {
-		sort.Strings(c.ModifiedNodeURIs)
-		out = append(out, *c)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].MinDependencyHops != out[j].MinDependencyHops {
-			return out[i].MinDependencyHops < out[j].MinDependencyHops
-		}
-		return out[i].OccurredAt.After(out[j].OccurredAt)
-	})
-	if len(out) > 15 {
-		out = out[:15]
-	}
-	return out
 }
 
 func sortRefs(refs []NodeRef) {
@@ -680,48 +553,63 @@ func (e *Engine) subgraphLocked(included map[string]bool) ([]NodeSnapshot, []Edg
 	return nodes, edges
 }
 
-func (e *Engine) SubgraphFromRoot(tenantID, rootURI string, authorizedTenants map[string]bool, maxDepth int) ([]NodeSnapshot, []EdgeSnapshot) {
-	if maxDepth <= 0 || maxDepth > 6 {
-		maxDepth = 4
-	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	resolved := e.resolveURI(tenantID, rootURI)
-	startKey := nodeKey(tenantID, resolved)
-	if n, ok := e.nodes[startKey]; !ok || !n.Active || !authorizedTenants[tenantID] {
-		return nil, nil
-	}
+const MaxTraversalDepth = 6
 
+func traversalDepth(requested int) int {
+	if requested < 1 || requested > MaxTraversalDepth {
+		return 4
+	}
+	return requested
+}
+
+// distancesLocked finds shortest paths through active nodes and edges in
+// either direction. Omit predicates to include every relationship type.
+func (e *Engine) distancesLocked(tenantID, uri string, visible map[string]bool, depth int, predicates ...string) map[string]int {
+	start := nodeKey(tenantID, e.resolveURI(tenantID, uri))
+	if n := e.nodes[start]; !visible[tenantID] || n == nil || !n.Active {
+		return nil
+	}
 	adj := make(map[string][]string)
 	for _, edge := range e.edges {
-		if !edge.Active || !authorizedTenants[edge.SubjectTenantID] || !authorizedTenants[edge.ObjectTenantID] {
+		if !edge.Active || !visible[edge.SubjectTenantID] || !visible[edge.ObjectTenantID] || len(predicates) > 0 && !slices.Contains(predicates, edge.Predicate) {
 			continue
 		}
-		sk := nodeKey(edge.SubjectTenantID, edge.SubjectURI)
-		dk := nodeKey(edge.ObjectTenantID, edge.ObjectURI)
-		adj[sk] = append(adj[sk], dk)
-		adj[dk] = append(adj[dk], sk)
+		src, dst := nodeKey(edge.SubjectTenantID, edge.SubjectURI), nodeKey(edge.ObjectTenantID, edge.ObjectURI)
+		adj[src] = append(adj[src], dst)
+		adj[dst] = append(adj[dst], src)
 	}
-
-	dist := map[string]int{startKey: 0}
-	queue := []string{startKey}
-	included := make(map[string]bool)
+	depth = traversalDepth(depth)
+	dist := map[string]int{start: 0}
+	queue := []string{start}
 	for len(queue) > 0 {
 		curr := queue[0]
 		queue = queue[1:]
-		if n := e.nodes[curr]; n == nil || !n.Active {
+		if dist[curr] >= depth {
 			continue
 		}
-		included[curr] = true
-		if dist[curr] >= maxDepth {
-			continue
-		}
-		for _, nxt := range adj[curr] {
-			if _, seen := dist[nxt]; !seen {
-				dist[nxt] = dist[curr] + 1
-				queue = append(queue, nxt)
+		for _, next := range adj[curr] {
+			if _, ok := dist[next]; ok {
+				continue
+			}
+			if n := e.nodes[next]; n != nil && n.Active {
+				dist[next] = dist[curr] + 1
+				queue = append(queue, next)
 			}
 		}
+	}
+	return dist
+}
+
+func (e *Engine) SubgraphFromRoot(tenantID, rootURI string, authorizedTenants map[string]bool, maxDepth int) ([]NodeSnapshot, []EdgeSnapshot) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	dist := e.distancesLocked(tenantID, rootURI, authorizedTenants, maxDepth)
+	if len(dist) == 0 {
+		return nil, nil
+	}
+	included := make(map[string]bool, len(dist))
+	for key := range dist {
+		included[key] = true
 	}
 	return e.subgraphLocked(included)
 }
@@ -743,7 +631,7 @@ func (e *Engine) PortalServices(tenantID string) []PortalService {
 			continue
 		}
 		party, service := e.nodes[nodeKey(tenantID, edge.SubjectURI)], e.nodes[nodeKey(tenantID, edge.ObjectURI)]
-		if party == nil || !party.Active || party.SidLayer != "party" || service == nil || !service.Active || service.SidLayer != "customer_facing_service" {
+		if !activeLayer(party, "party") || !activeLayer(service, "customer_facing_service") {
 			continue
 		}
 		seen[edge.ObjectURI] = true

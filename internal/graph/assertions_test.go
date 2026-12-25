@@ -41,6 +41,12 @@ func TestSourceMerging(t *testing.T) {
 	apply(edge)
 	edge.Kind = "edge_retire"
 	apply(edge)
+	// The relationship survives while the database endpoint is pending.
+	pending, links := engine.SubgraphFromRoot(node.TenantID, node.SubjectURI, map[string]bool{node.TenantID: true}, 1)
+	if len(pending) != 1 || len(links) != 0 {
+		t.Fatalf("unexpected discovery before the database arrived: %+v %+v", pending, links)
+	}
+	apply(Assertion{TenantID: node.TenantID, Kind: "node_upsert", SubjectLayer: edge.ObjectLayer, SubjectURI: edge.ObjectURI, SourceConnector: "inventory", Now: now})
 	_, edges := engine.SubgraphFromRoot(node.TenantID, node.SubjectURI, map[string]bool{node.TenantID: true}, 1)
 	if len(edges) != 1 || edges[0].HighestSource != "gitops" || edges[0].StaleAfterEpochMS != now.Add(30*time.Second).UnixMilli() {
 		t.Fatalf("surviving relationship lost: %+v", edges)

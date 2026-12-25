@@ -151,3 +151,76 @@ func TestConcurrentNodeReadWriteNoMapRace(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestBlastRadiusRequiresActiveEndpointAssertions(t *testing.T) {
+	e := NewEngine("infra")
+	now := time.Now().UTC()
+	scope := map[string]bool{"shop": true}
+	apply := func(a Assertion) {
+		t.Helper()
+		a.TenantID = "shop"
+		a.Now = now
+		if err := e.ApplyAssertion(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(Assertion{Kind: "edge_upsert", SubjectURI: "service", SubjectLayer: "customer_facing_service", Predicate: "REALIZED_BY", ObjectLayer: "resource", ObjectURI: "app"})
+	if got := e.Inventory([]string{"shop"}, NodeFilter{}); len(got) != 0 {
+		t.Errorf("invented inventory for pending endpoints: %+v", got)
+	}
+	impact := func() BlastRadiusReport { return e.ComputeBlastRadius("shop", []string{"app"}, scope, now) }
+	if got := impact(); got.RedactedSummary.UnresolvedTargetCount != 1 || len(got.VisitedNodes) != 0 {
+		t.Errorf("resolved pending endpoint: %+v", got)
+	}
+	apply(Assertion{Kind: "node_upsert", SubjectLayer: "resource", SubjectURI: "app"})
+	if got := impact(); len(got.AuthorizedImpacted) != 0 || len(got.VisitedNodes) != 1 {
+		t.Errorf("invented service: %+v", got)
+	}
+	apply(Assertion{Kind: "node_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "service"})
+	if got := impact(); len(got.AuthorizedImpacted) != 1 || len(got.VisitedNodes) != 2 {
+		t.Errorf("lost out-of-order dependency: %+v", got)
+	}
+	apply(Assertion{Kind: "node_retire", SubjectLayer: "resource", SubjectURI: "app"})
+	if got := impact(); got.RedactedSummary.UnresolvedTargetCount != 1 {
+		t.Errorf("revived retired endpoint: %+v", got)
+	}
+}
+
+func TestBlastRadiusMatchesOnlyLocalSubscribersAndAgreements(t *testing.T) {
+	now := time.Now().UTC()
+	e := NewEngine("infra")
+	apply := func(a Assertion) {
+		t.Helper()
+		a.Now = now
+		a.CallerIsMSP = true
+		if err := e.ApplyAssertion(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(Assertion{TenantID: "shop", Kind: "node_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "service", Attributes: map[string]any{"environment": "live"}})
+	link := func(tenant, party, agreement string) {
+		apply(Assertion{TenantID: tenant, Kind: "node_upsert", SubjectLayer: party, SubjectURI: "vip", Attributes: map[string]any{"is_vip": true}})
+		apply(Assertion{TenantID: tenant, Kind: "node_upsert", SubjectLayer: agreement, SubjectURI: "sla", Attributes: map[string]any{"tier_code": "platinum"}})
+		apply(Assertion{TenantID: tenant, Kind: "edge_upsert", SubjectLayer: party, SubjectURI: "vip", Predicate: "SUBSCRIBES_TO", ObjectTenantID: "shop", ObjectLayer: "customer_facing_service", ObjectURI: "service"})
+		apply(Assertion{TenantID: "shop", Kind: "edge_upsert", SubjectLayer: "customer_facing_service", SubjectURI: "service", Predicate: "GOVERNED_BY", ObjectTenantID: tenant, ObjectLayer: agreement, ObjectURI: "sla"})
+	}
+	link("infra", "party", "agreement")
+	link("shop", "resource", "identity")
+	check := func() ImpactedService {
+		t.Helper()
+		got := e.ComputeBlastRadius("shop", []string{"service"}, map[string]bool{"shop": true}, now)
+		if len(got.AuthorizedImpacted) != 1 {
+			t.Fatalf("missing service: %+v", got)
+		}
+		return got.AuthorizedImpacted[0]
+	}
+	if got := check(); got.VIPSubscriber || got.SLATier != "unmapped" {
+		t.Errorf("unexpected subscriber or SLA: %+v", got)
+	}
+	apply(Assertion{TenantID: "shop", Kind: "node_retire", SubjectLayer: "resource", SubjectURI: "vip"})
+	apply(Assertion{TenantID: "shop", Kind: "node_retire", SubjectLayer: "identity", SubjectURI: "sla"})
+	link("shop", "party", "agreement")
+	if got := check(); !got.VIPSubscriber || got.SLATier != "platinum" {
+		t.Errorf("missing subscriber or SLA: %+v", got)
+	}
+}

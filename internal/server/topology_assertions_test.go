@@ -263,3 +263,77 @@ func checkTopologyWrites(t *testing.T, st *State, srv *httptest.Server, opt conn
 		}
 	})
 }
+
+func TestTopologyChangeHistory(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{true: "postgres", false: "memory"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			const resource = v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE
+			const change = v1.SidEntityLayer_SID_ENTITY_LAYER_CHANGE_EVENT
+			const upsert = v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT
+			target := "sid:resource:history:" + id.NewV7()
+			event := "sid:change:" + id.NewV7()
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			write := func(data string) error {
+				_, err := c.cp.IngestAssertions(ctx, v101AuthReq(&v1.IngestAssertionsRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), Assertions: []*v1.GraphAssertionInput{
+					{AssertionKind: upsert, SubjectLayer: resource, SubjectUri: target},
+					{AssertionKind: upsert, SubjectLayer: change, SubjectUri: event, AttributesJson: data},
+					{AssertionKind: v1.AssertionKind_ASSERTION_KIND_EDGE_UPSERT, SubjectLayer: change, SubjectUri: event, Predicate: "MODIFIED", ObjectLayer: resource, ObjectUri: target},
+				}}, c.token))
+				return err
+			}
+			if err := write(`{"occurred_at_epoch_ms":"last week"}`); connect.CodeOf(err) != connect.CodeInvalidArgument {
+				t.Fatalf("bad date: %v", err)
+			}
+			at := now.Add(-time.Hour)
+			if err := write(fmt.Sprintf(`{"occurred_at_epoch_ms":%d}`, at.UnixMilli())); err != nil {
+				t.Fatal(err)
+			}
+			recent := func(uri string, seconds, hops int32) ([]*v1.CorrelatedChangeEvent, error) {
+				res, err := c.cp.CorrelateRecentChanges(ctx, v101AuthReq(&v1.CorrelateRecentChangesRequest{TenantId: c.tenant, OriginSidUri: uri, LookbackSeconds: seconds, MaxHops: hops}, c.token))
+				if err != nil {
+					return nil, err
+				}
+				return res.Msg.Changes, nil
+			}
+			changes, err := recent("  "+target+" ", 0, 0)
+			if err != nil || len(changes) != 1 || changes[0].ChangeUri != event || !changes[0].OccurredAt.AsTime().Equal(at) {
+				t.Errorf("default window: %+v %v", changes, err)
+			}
+			if changes, err := recent(target, 60, 6); err != nil || len(changes) != 0 {
+				t.Errorf("short window: %+v %v", changes, err)
+			}
+			for _, tc := range []struct {
+				uri           string
+				seconds, hops int32
+			}{{" ", 1, 1}, {target, -1, 1}, {target, 604801, 1}, {target, 1, -1}, {target, 1, 7}} {
+				if _, err := recent(tc.uri, tc.seconds, tc.hops); connect.CodeOf(err) != connect.CodeInvalidArgument {
+					t.Errorf("invalid correlation %+v: %v", tc, err)
+				}
+			}
+			sub := func(uri string, depth int32) ([]*v1.SidGraphNode, error) {
+				res, err := c.cp.GetServiceSubgraph(ctx, v101AuthReq(&v1.GetServiceSubgraphRequest{TenantId: c.tenant, RootSidUri: uri, MaxDepth: depth}, c.token))
+				if err != nil {
+					return nil, err
+				}
+				return res.Msg.Nodes, nil
+			}
+			if nodes, err := sub(" "+target+" ", 1); err != nil || len(nodes) != 2 {
+				t.Errorf("subgraph: %+v %v", nodes, err)
+			}
+			for _, tc := range []struct {
+				uri   string
+				depth int32
+			}{{"\t", 2}, {target, -1}, {target, 7}} {
+				if _, err := sub(tc.uri, tc.depth); connect.CodeOf(err) != connect.CodeInvalidArgument {
+					t.Errorf("invalid subgraph %+v: %v", tc, err)
+				}
+			}
+			blast, err := c.cp.GetBlastRadius(ctx, v101AuthReq(&v1.GetBlastRadiusRequest{TargetTenantId: c.tenant, TargetSidUris: []string{" " + target + " "}}, c.token))
+			if err != nil || blast.Msg.RedactedSummary.UnresolvedTargetCount > 0 || len(blast.Msg.SubgraphNodes) == 0 {
+				t.Errorf("blast radius: %+v %v", blast, err)
+			}
+		})
+	}
+}
