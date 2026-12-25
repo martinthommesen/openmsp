@@ -1,3 +1,4 @@
+import { focusHeading } from "./focusHeading"
 import { Code } from "@connectrpc/connect"
 import {
   AlarmAckState,
@@ -13,6 +14,7 @@ import { useId, useLayoutEffect, useRef, useState } from "react"
 import { useShellContext } from "../router"
 import {
   activeAlarm,
+  alarmId,
   alarmRequest,
   submitAlarm,
   type AlarmReview,
@@ -82,8 +84,6 @@ const actions = {
     success: "Alarm cleared. The ticket is unchanged.",
   },
 } as const
-
-const alarmId = (alarm: AlarmRow) => `ALM-${alarm.id.slice(-6).toUpperCase()}`
 
 function AlarmSummary({ alarm, actor }: { alarm: AlarmRow; actor: string }) {
   const acknowledged = alarm.ackState === AlarmAckState.ACKNOWLEDGED
@@ -170,11 +170,7 @@ export function AlarmJump({ data }: { data: TicketAlarmData }) {
       <Button
         compact
         aria-controls={data.headingId}
-        onClick={() => {
-          const target = document.getElementById(data.headingId)
-          target?.focus({ preventScroll: true })
-          target?.scrollIntoView({ block: "center" })
-        }}
+        onClick={() => focusHeading(data.headingId)}
       >
         View alarms ({data.active.length} active)
       </Button>

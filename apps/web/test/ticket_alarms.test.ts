@@ -9,6 +9,7 @@ import {
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
 import { expect, it } from "vitest"
+import { pageReceipt } from "../src/runtime/incidentPages"
 import { alarmRequest, confirmedAlarm } from "../src/runtime/alarmActions"
 import { createDemoFallbackClients } from "../src/runtime/demo_fixtures"
 import {
@@ -183,6 +184,30 @@ it("pages only a matching open target and replays the original receipt after rec
   }
   const result = await operations.triggerIncidentPage(req)
   expect(result.page?.id).toBe(page.id)
+  expect(result.reusedActivePage).toBe(true)
+  const submitted = {
+    ...req,
+    workItemId: alarm.workItemId,
+    expectedPolicyVersion: 3n,
+  }
+  expect(pageReceipt(submitted, page.teamId, result)?.reusedActivePage).toBe(
+    true,
+  )
+  expect(
+    pageReceipt(submitted, page.teamId, { ...result, reusedActivePage: false }),
+  ).toBeUndefined()
+  for (const mismatch of [
+    { teamId: "other" },
+    { tenantId: "other" },
+    { workItemId: other!.id, alarmId: "" },
+  ]) {
+    expect(
+      pageReceipt(submitted, page.teamId, {
+        ...result,
+        page: { ...page, ...mismatch },
+      }),
+    ).toBeUndefined()
+  }
   await operations.clearAlarm({
     ...target,
     expectedVersion: alarm.version,
@@ -241,4 +266,47 @@ it("keeps the page and acknowledgement private if the actor moves to a client ro
   expect(
     (await operations.listIncidentPages({ tenantId })).pages.map((p) => p.id),
   ).not.toContain(page!.id)
+})
+
+it("keeps the open list cursor usable when its last entry has since resolved", async () => {
+  const { operations } = setup()
+  const seeded = (await operations.listIncidentPages({ tenantId })).pages[0]!
+  const request = {
+    tenantId,
+    escalationPolicyId: seeded.escalationPolicyId,
+    summary: "New report",
+    expectedPolicyVersion: 1n,
+    expectedTeamVersion: 1n,
+    idempotencyKey: "first-event",
+  }
+  const receipt = await operations.triggerIncidentPage(request)
+  expect(receipt.reusedActivePage).toBe(false)
+  const statuses = ["TRIGGERED", "ACKNOWLEDGED"]
+  const before = await operations.listIncidentPages({
+    tenantId,
+    statuses,
+    page: { pageSize: 1, includeTotalCount: true },
+  })
+  expect(before.pages.map((p) => p.id)).toEqual([receipt.page!.id])
+  expect(before.page?.totalCount).toBe(2n)
+  await operations.acknowledgeIncidentPage({
+    tenantId,
+    pageId: receipt.page!.id,
+    idempotencyKey: "finish",
+    resolve: true,
+  })
+  await operations.triggerIncidentPage({
+    ...request,
+    idempotencyKey: "another-event",
+  })
+  const next = await operations.listIncidentPages({
+    tenantId,
+    statuses,
+    page: { pageToken: before.page!.nextPageToken },
+  })
+  expect(next.pages.map((p) => p.id)).toEqual([seeded.id])
+  expect(next.page?.nextPageToken).toBe("")
+  await expect(
+    operations.listIncidentPages({ tenantId, statuses: ["ANY"] }),
+  ).rejects.toMatchObject({ code: Code.InvalidArgument })
 })

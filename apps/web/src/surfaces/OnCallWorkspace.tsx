@@ -87,7 +87,7 @@ function OnCallEditor({
               id: "pages",
               label: "Incident pages",
               count: data.pageList.isSuccess
-                ? data.pages.filter((p) => p.status !== "RESOLVED").length
+                ? data.pageList.data.total
                 : undefined,
             },
             {

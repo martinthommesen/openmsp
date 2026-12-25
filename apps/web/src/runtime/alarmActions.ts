@@ -16,6 +16,9 @@ import {
 export type AlarmAction = "acknowledge" | "release" | "clear"
 export type AlarmReview = { alarm: AlarmRow; action: AlarmAction }
 
+export const alarmId = (alarm: Pick<AlarmRow, "id">) =>
+  `ALM-${alarm.id.slice(-6).toUpperCase()}`
+
 export function activeAlarm(row: AlarmRow) {
   return (
     row.state === AlarmLifecycleState.RAISED ||

@@ -1,6 +1,10 @@
+import type { Timestamp } from "@bufbuild/protobuf/wkt"
+import { orderedEvents } from "./event_time"
+import { loadZonedClock } from "./zoned_time"
 import { Code, ConnectError } from "@connectrpc/connect"
 import {
   type PageRequest,
+  isUuid,
   type ListWorkItemsRequest,
   type WorkItem,
   WorkItemKind,
@@ -90,4 +94,49 @@ export function demoWorkItemPage(
   )
   const { rows, page } = demoPage(items, req.page)
   return { items: rows, page }
+}
+
+// Use the last trigger time and ID even if the row no longer matches the
+// status filter when the next request arrives.
+export async function demoEventPage<T extends { id: string }>(
+  visible: readonly T[],
+  page: PageRequest | undefined,
+  time: (entry: T) => Timestamp | undefined,
+) {
+  const size = Math.min(page?.pageSize || 100, 500)
+  const offset = page?.offset ?? 0
+  if (size < 0 || offset < 0 || (page?.pageToken && offset))
+    throw new ConnectError("Invalid offset or page size", Code.InvalidArgument)
+  let events = await orderedEvents(visible, time)
+  if (page?.pageToken) {
+    const clock = await loadZonedClock()
+    try {
+      const [stamp, id, ...extra] = atob(
+        page.pageToken.replaceAll("-", "+").replaceAll("_", "/"),
+      ).split("|")
+      if (!stamp || !id || !isUuid(id) || extra.length) throw new Error()
+      const instant = clock.Instant.from(stamp)
+      events = events.filter(({ entry, at }) => {
+        const cmp = at ? clock.Instant.compare(at, instant) : -1
+        return cmp < 0 || (cmp === 0 && entry.id < id)
+      })
+    } catch {
+      throw new ConnectError("Invalid event page token", Code.InvalidArgument)
+    }
+  }
+  const selected = events.slice(offset, offset + size)
+  const last = selected.at(-1)
+  return {
+    rows: selected.map(({ entry }) => entry),
+    page: {
+      totalCount: page?.includeTotalCount ? BigInt(visible.length) : 0n,
+      nextPageToken:
+        last?.at && offset + size < events.length
+          ? btoa(last.at.toString() + "|" + last.entry.id)
+              .replaceAll("+", "-")
+              .replaceAll("/", "_")
+              .replace(/=+$/, "")
+          : "",
+    },
+  }
 }

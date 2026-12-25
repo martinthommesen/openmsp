@@ -68,12 +68,12 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	visibility v1.VisibilityTier,
 	summary string,
 	triggerReason string,
-) (*v1.IncidentPage, *v1.AuditSeal, error) {
+) (*v1.TriggerIncidentPageResponse, error) {
 	if pol == nil {
-		return nil, nil, errors.New("escalation policy is required")
+		return nil, errors.New("escalation policy is required")
 	}
 	if pol.ArchivedAt != nil {
-		return nil, nil, postgres.ErrPolicyArchived
+		return nil, postgres.ErrPolicyArchived
 	}
 	now := time.Now().UTC()
 	var sess postgres.SessionContext
@@ -99,7 +99,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	}
 	responderID, err := s.resolveStepResponderInternal(ctx, sess, tenantID, pol.TeamId, firstStep, now)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	pageID := id.NewV7()
@@ -141,10 +141,10 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	initialOpID := buildOnCallOperationID(page.Id, 0, firstStepNum, false)
 	initialNotif, teamVersion, err := s.notificationForPage(ctx, sess, page, "triggered", initialOpID, now)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if expectedTeam > 0 && teamVersion != expectedTeam {
-		return nil, nil, postgres.ErrVersionConflict
+		return nil, postgres.ErrVersionConflict
 	}
 	page.DeliveryStatus = "SKIPPED"
 	if initialNotif != nil {
@@ -170,15 +170,15 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	if s.State.PGStore != nil {
 		walBytes, err := json.Marshal(wfEnv)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		auditIn := s.State.BuildAuditInput(tenantID, caller, "oncall.page_triggered", "openmsp://incident_page/"+page.Id, auditPayload)
 		stored, deduped, sealedEntry, uErr := s.State.PGStore.TriggerIncidentPageAtomicWithNotification(ctx, sess, page, teamVersion, walBytes, initialNotif, &auditIn)
 		if uErr != nil {
-			return nil, nil, uErr
+			return nil, uErr
 		}
 		if deduped {
-			return stored, nil, nil
+			return &v1.TriggerIncidentPageResponse{Page: stored, ReusedActivePage: true}, nil
 		}
 		page = stored
 		if sealedEntry != nil {
@@ -191,22 +191,22 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		target, targetErr := s.State.pagingTargetLocked(tenantID, page.WorkItemId, page.AlarmId)
 		if targetErr != nil || !target.active() || target.visibility() != page.Visibility {
 			s.State.mu.Unlock()
-			return nil, nil, errInactiveTarget
+			return nil, errInactiveTarget
 		}
 		if s.State.findTeamLocked(tenantID, pol.TeamId).GetVersion() != teamVersion || !slices.ContainsFunc(s.State.escalationPolicies[tenantID], func(current *v1.EscalationPolicy) bool {
 			return current.Id == pol.Id && current.ArchivedAt == nil && current.Version == pol.Version
 		}) {
 			s.State.mu.Unlock()
-			return nil, nil, postgres.ErrVersionConflict
+			return nil, postgres.ErrVersionConflict
 		}
 		if existing := s.State.activePageLocked(page); existing != nil {
 			s.State.mu.Unlock()
-			return existing, nil, nil
+			return &v1.TriggerIncidentPageResponse{Page: existing, ReusedActivePage: true}, nil
 		}
 		seal, err = s.State.AppendAuditContext(ctx, sess, tenantID, caller, "oncall.page_triggered", "openmsp://incident_page/"+page.Id, auditPayload)
 		if err != nil {
 			s.State.mu.Unlock()
-			return nil, nil, err
+			return nil, err
 		}
 		stored := proto.CloneOf(page)
 		s.State.incidentPages[tenantID] = append([]*v1.IncidentPage{stored}, s.State.incidentPages[tenantID]...)
@@ -225,10 +225,10 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	if initialNotif != nil && s.State.PGStore == nil {
 		page, err = s.deliverPageOperation(ctx, page, initialOpID)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	return page, seal, nil
+	return &v1.TriggerIncidentPageResponse{Page: page, AuditSeal: seal}, nil
 }
 
 func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *connect.Request[v1.TriggerIncidentPageRequest]) (*connect.Response[v1.TriggerIncidentPageResponse], error) {
@@ -288,7 +288,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 		if pol.Version != m.ExpectedPolicyVersion {
 			return nil, postgres.ErrVersionConflict
 		}
-		page, seal, tErr := s.triggerIncidentPageInternal(
+		receipt, tErr := s.triggerIncidentPageInternal(
 			ctx,
 			caller,
 			tenantID,
@@ -303,10 +303,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 		if errors.Is(tErr, errInactiveTarget) {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, tErr)
 		}
-		if tErr != nil {
-			return nil, tErr
-		}
-		return &v1.TriggerIncidentPageResponse{Page: page, AuditSeal: seal}, nil
+		return receipt, tErr
 	})
 	if err != nil {
 		return nil, err
@@ -470,52 +467,6 @@ func (s *ControlPlaneServer) AcknowledgeIncidentPage(ctx context.Context, req *c
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("incident page not found"))
 	}
 	return resp, nil
-}
-
-func (s *ControlPlaneServer) ListIncidentPages(ctx context.Context, req *connect.Request[v1.ListIncidentPagesRequest]) (*connect.Response[v1.ListIncidentPagesResponse], error) {
-	caller, err := s.State.AuthenticateRequest(ctx, req.Header())
-	if err != nil {
-		return nil, err
-	}
-	tenantID := s.State.ResolveTenantIDContext(ctx, req.Msg.TenantId)
-	if tenantID == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("tenant_id is required"))
-	}
-	if err := s.State.CheckPermissionContext(ctx, caller, tenantID, PermReadOperational, false); err != nil {
-		return nil, err
-	}
-	statusFilter := strings.ToUpper(strings.TrimSpace(req.Msg.StatusFilter))
-	if s.State.PGStore != nil {
-		sess, sErr := s.State.SessionForCallerContext(ctx, caller, PermReadOperational, "", false)
-		if sErr != nil {
-			return nil, sErr
-		}
-		list, lErr := s.State.PGStore.ListIncidentPages(ctx, sess, tenantID, statusFilter)
-		if lErr != nil {
-			return nil, connect.NewError(connect.CodeInternal, lErr)
-		}
-		filtered := make([]*v1.IncidentPage, 0, len(list))
-		for _, pg := range list {
-			if CanViewVisibility(caller, pg.Visibility) {
-				filtered = append(filtered, pg)
-			}
-		}
-		return connect.NewResponse(&v1.ListIncidentPagesResponse{Pages: filtered}), nil
-	}
-
-	s.State.mu.RLock()
-	defer s.State.mu.RUnlock()
-	var out []*v1.IncidentPage
-	for _, pg := range s.State.incidentPages[tenantID] {
-		if !CanViewVisibility(caller, pg.Visibility) {
-			continue
-		}
-		if statusFilter != "" && strings.ToUpper(pg.Status) != statusFilter {
-			continue
-		}
-		out = append(out, proto.Clone(pg).(*v1.IncidentPage))
-	}
-	return connect.NewResponse(&v1.ListIncidentPagesResponse{Pages: out}), nil
 }
 
 func selectPinnedStep(steps []*v1.EscalationStep, stepNum int32) *v1.EscalationStep {

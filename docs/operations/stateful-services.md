@@ -712,7 +712,13 @@ Deploy the API, generated clients, web app and smoke scripts together. Refresh o
 
 `TriggerIncidentPage` accepts an open `work_item_id`, an active `alarm_id`, or neither for an independent page. For a linked alarm, supply both IDs from the same tenant. A mismatched or omitted ticket on a linked alarm returns `NOT_FOUND`. A cleared alarm or a terminal ticket returns `FAILED_PRECONDITION`. Maintenance suppression stops automatic paging. An operator can still page a suppressed alarm manually.
 
-For each policy, a triggered or acknowledged page for the same ticket or alarm takes precedence over creating a new one. An existing ticket page wins if both match. A page created before an alarm gains a ticket keeps its original target, message and policy revision. Check the returned page before assuming the new summary was sent. If delivery is uncertain, retry the identical request with the same idempotency key. Refresh the page list for its current status.
+For each policy, a triggered or acknowledged page for the same ticket or alarm takes precedence over creating a new one. An existing ticket page wins if both match. A page created before an alarm gains a ticket keeps its original target, message and policy revision. Check `reused_active_page` on the response. When true, OpenMSP returned an existing page without sending the new summary. If delivery is uncertain, retry the identical request with the same idempotency key. Refresh the page list for its current status.
+
+### Listing pages
+
+Deploy the generated clients with the API. `ListIncidentPages` requires a tenant ID. Supply `statuses` as a list of `TRIGGERED`, `ACKNOWLEDGED`, `EXHAUSTED` or `RESOLVED`. Omit the list to include all visible pages. Refresh active incidents with the first three statuses. Exhausted pages remain open for resolution even though escalation has ended.
+
+Pages are ordered by trigger time and then by ID, newest first. The default page size is 100 and the maximum is 500. Request `page.include_total_count` for the visible count across the selected statuses. Keep the tenant and statuses unchanged and pass `page.next_page_token` back in `page.page_token` to continue. Use `offset` only on the first request. A new trigger will appear when you refresh the first page. Status changes can move incidents between lists while you are reading.
 
 ### Alarm page cutover
 

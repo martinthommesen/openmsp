@@ -982,6 +982,9 @@ message TriggerIncidentPageRequest {
 message TriggerIncidentPageResponse {
   IncidentPage page = 1;
   AuditSeal audit_seal = 2;
+  // True if the ticket or alarm already had an active page under this
+  // policy. Its original message, target and routing revision are retained.
+  bool reused_active_page = 3;
 }
 
 message AcknowledgeIncidentPageRequest {
@@ -999,10 +1002,15 @@ message AcknowledgeIncidentPageResponse {
 
 message ListIncidentPagesRequest {
   string tenant_id = 1;
-  string status_filter = 2;
+  // Match any of TRIGGERED, ACKNOWLEDGED, EXHAUSTED or RESOLVED.
+  // Leave empty for all visible pages.
+  repeated string statuses = 2;
+  // Newest trigger first. Continue with the returned token.
+  PageRequest page = 3;
 }
 
 message ListIncidentPagesResponse {
   repeated IncidentPage pages = 1;
+  PageResponse page = 2;
 }
 

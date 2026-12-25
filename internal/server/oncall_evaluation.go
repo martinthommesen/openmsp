@@ -194,7 +194,7 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 		return nil
 	}
 	cp := &ControlPlaneServer{State: s}
-	_, _, err = cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, selected, 0, d.Ticket, d.Alarm, target.visibility(), summary, reason)
+	_, err = cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, selected, 0, d.Ticket, d.Alarm, target.visibility(), summary, reason)
 	if errors.Is(err, errInactiveTarget) {
 		return nil
 	}

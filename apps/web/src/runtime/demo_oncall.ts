@@ -1,3 +1,4 @@
+import { activePageFor, isActivePage } from "./incidentPages"
 import { Code, ConnectError, type ServiceImpl } from "@connectrpc/connect"
 import { timestampFromMs, timestampMs } from "@bufbuild/protobuf/wkt"
 import {
@@ -15,6 +16,7 @@ import {
   type OnCallOverride,
   type OperationsService,
 } from "@openmsp/rpc-contracts"
+import { demoEventPage } from "./demo_pages"
 import type { DemoCommand } from "./demo_commands"
 import { isTerminalWorkItemState, type ActivePersona } from "./openmsp_data"
 import { isWorkspaceEligibleRole } from "./persona"
@@ -196,8 +198,6 @@ export function demoOnCall(
     if (!schedule || schedule.version !== version) stale()
     return schedule
   }
-  const current = (p: IncidentPage) =>
-    p.status === "TRIGGERED" || p.status === "ACKNOWLEDGED"
   const canSee = (p: IncidentPage) => canViewTier(persona().role, p.visibility)
   function visibleReceipt<T extends { page: IncidentPage }>(receipt: T) {
     if (!canSee(receipt.page))
@@ -229,7 +229,7 @@ export function demoOnCall(
         (p) => !p.archivedAt && references(p.steps),
       ) ||
       localIncidentPages.some(
-        (p) => current(p) && references(pins.get(p.id) ?? []),
+        (p) => isActivePage(p) && references(pins.get(p.id) ?? []),
       )
     )
   }
@@ -491,7 +491,7 @@ export function demoOnCall(
         const history = localIncidentPages.filter(
           (row) => row.escalationPolicyId === p.id,
         )
-        if (history.some(current)) used()
+        if (history.some(isActivePage)) used()
         const index = localEscalationPolicies.indexOf(p)
         if (history.length)
           localEscalationPolicies[index] = {
@@ -503,16 +503,29 @@ export function demoOnCall(
         return {}
       })
     },
-    listIncidentPages(req) {
+    async listIncidentPages(req) {
       access(req.tenantId)
-      return {
-        pages: localIncidentPages.filter(
-          (p) =>
-            p.tenantId === req.tenantId &&
-            canSee(p) &&
-            (!req.statusFilter || p.status === req.statusFilter),
-        ),
+      const statuses = new Set(req.statuses)
+      for (const status of statuses) {
+        if (
+          !["TRIGGERED", "ACKNOWLEDGED", "EXHAUSTED", "RESOLVED"].includes(
+            status,
+          )
+        )
+          invalid("Invalid incident page status")
       }
+      const visible = localIncidentPages.filter(
+        (p) =>
+          p.tenantId === req.tenantId &&
+          canSee(p) &&
+          (!statuses.size || statuses.has(p.status)),
+      )
+      const { rows, page } = await demoEventPage(
+        visible,
+        req.page,
+        (row) => row.triggeredAt,
+      )
+      return { pages: rows, page }
     },
     async triggerIncidentPage(req) {
       const clock = await loadZonedClock()
@@ -561,16 +574,13 @@ export function demoOnCall(
             )
           )
             stale()
-          const active = localIncidentPages.filter(
-            (row) =>
-              row.tenantId === req.tenantId &&
-              row.escalationPolicyId === p.id &&
-              current(row),
-          )
-          const existing =
-            (work && active.find((row) => row.workItemId === work.id)) ??
-            (alarm && active.find((row) => row.alarmId === alarm.id))
-          if (existing) return { page: existing }
+          const existing = activePageFor(localIncidentPages, {
+            tenantId: req.tenantId,
+            escalationPolicyId: p.id,
+            workItemId,
+            alarmId,
+          })
+          if (existing) return { page: existing, reusedActivePage: true }
           const first = p.steps[0]!
           const at = Date.now()
           let responder = ""
@@ -668,7 +678,7 @@ export function demoOnCall(
     const now = timestampFromMs(Date.now())
     for (const [index, page] of localIncidentPages.entries()) {
       if (
-        (!current(page) && page.status !== "EXHAUSTED") ||
+        (!isActivePage(page) && page.status !== "EXHAUSTED") ||
         page.tenantId !== target.tenantId
       )
         continue

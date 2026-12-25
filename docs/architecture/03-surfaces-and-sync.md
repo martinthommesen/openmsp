@@ -55,6 +55,17 @@ On the selected ticket, **Alarms** shows the active signals, affected resources,
 - Choose **Clear alarm** only after confirming recovery. Check the tenant, ticket and alarm in the dialog. Describe the evidence for the audit log. Clearing resolves pages linked to this alarm and leaves the ticket unchanged.
 - If another responder or the monitor updates the alarm during review, cancel and read the new status. If the reply is lost, choose **Retry change** without editing the details. The application uses the same key and preserves any newer state received from the live stream. See [alarm commands](../operations/stateful-services.md#alarm-acknowledgement-and-clearing).
 
+### On-call incidents
+
+Select a tenant and open **On-Call → Incident pages**. The open list includes triggered, acknowledged and exhausted pages. Its tab count covers all visible open incidents. The workspace refreshes open pages every ten seconds. Select **Show more open incidents** for another 25. Expand **Resolved incidents** to load history in groups of 15. Use the linked ticket key to move directly to its timeline in Triage.
+
+Under **Page a team**, choose an escalation policy and review the first responder step and destination. A webhook receives the summary. A team without a webhook records a page locally. Follow the tenant’s disclosure rules when writing the summary.
+
+- Keep **Independent page** for an incident that has no linked ticket or alarm. Each new submission creates a separate page.
+- Select an open ticket to stop escalation automatically when the ticket closes. Select an active alarm to include its current ticket, if any. Clearing the alarm resolves the alarm’s page. Manual paging can override maintenance suppression.
+- If the policy already has an active page for the selected target, use **View active page**. A concurrent submission can also return an existing page. The draft remains unsent. After a lost reply, choose **Retry page** with the same selection and text to recover the original result.
+- **Acknowledge** stops further escalation. **Resolve** moves the page into history. These actions leave the ticket and alarm states unchanged. Check the delivery status before assuming anyone received a notification.
+
 ### Related tickets
 
 Use **Related tickets** in Triage to see which incidents block, duplicate, cause or mitigate each other. Each phrase describes the selected ticket. For example, if you see **Is blocked by ITEM-2**, ITEM-2 is the blocker. Follow its key to open the timeline. Following a relationship clears the queue filter, keeps the tenant selection and adds a browser history entry. Use Back to restore the original filter and ticket.

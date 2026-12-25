@@ -61,10 +61,10 @@ func TestManualPageTargetAndReceipt(t *testing.T) {
 		}
 		req := request(strings.ToUpper(alarm.WorkItemId), strings.ToUpper(alarm.Id))
 		page, err := send(req)
-		if err != nil || page.Msg.Page.AlarmId != alarm.Id || page.Msg.Page.WorkItemId != alarm.WorkItemId || page.Msg.AuditSeal == nil {
+		if err != nil || page.Msg.Page.AlarmId != alarm.Id || page.Msg.Page.WorkItemId != alarm.WorkItemId || page.Msg.AuditSeal == nil || page.Msg.ReusedActivePage {
 			t.Fatalf("target: %v %v", page, err)
 		}
-		if res, err := send(request(alarm.WorkItemId, "")); err != nil || res.Msg.Page.Id != page.Msg.Page.Id {
+		if res, err := send(request(alarm.WorkItemId, "")); err != nil || res.Msg.Page.Id != page.Msg.Page.Id || !res.Msg.ReusedActivePage || res.Msg.AuditSeal != nil {
 			t.Fatalf("duplicate page: %v %v", res, err)
 		}
 		if _, err := c.cp.ClearAlarm(ctx, v101AuthReq(&v1.ClearAlarmRequest{TenantId: c.tenant, AlarmId: alarm.Id, ExpectedVersion: alarm.Version, IdempotencyKey: id.NewV7(), ClearReason: "Healthy"}, c.token)); err != nil {
@@ -145,7 +145,7 @@ func TestConcurrentStandaloneAlarmPages(t *testing.T) {
 			t.Fatalf("expected ticket on same alarm: %v", linked)
 		}
 		res, err := c.cp.TriggerIncidentPage(ctx, v101AuthReq(request(linked.WorkItemId, linked.Id), c.token))
-		if err != nil || res.Msg.Page.Id != first || len(c.pagesForAlarm(t, alarm.Id)) != 1 {
+		if err != nil || res.Msg.Page.Id != first || !res.Msg.ReusedActivePage || len(c.pagesForAlarm(t, alarm.Id)) != 1 {
 			t.Fatalf("correlation duplicated active page %s: %v %v", first, res, err)
 		}
 
@@ -205,6 +205,74 @@ func TestPageReceiptsCheckCurrentVisibility(t *testing.T) {
 		}
 		if _, err := c.cp.AcknowledgeIncidentPage(ctx, v101AuthReq(ack, staff)); connect.CodeOf(err) != connect.CodeNotFound {
 			t.Errorf("acknowledgement after role change: %v", err)
+		}
+	})
+}
+
+func TestIncidentPageHistory(t *testing.T) {
+	forEachCommandStore(t, func(t *testing.T, c tenantClient) {
+		ctx := t.Context()
+		request := c.manualPager(t)
+		send := func(ticket string) *v1.IncidentPage {
+			t.Helper()
+			res, err := c.cp.TriggerIncidentPage(ctx, v101AuthReq(request(ticket, ""), c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Msg.Page
+		}
+		list := func(token string, statuses ...string) *v1.ListIncidentPagesResponse {
+			t.Helper()
+			res, err := c.cp.ListIncidentPages(ctx, v101AuthReq(&v1.ListIncidentPagesRequest{
+				TenantId: c.tenant, Statuses: statuses,
+				Page: &v1.PageRequest{PageSize: 1, PageToken: token, IncludeTotalCount: token == ""},
+			}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Msg
+		}
+		first := send("")
+		second := send("")
+		p := list("", "TRIGGERED", "ACKNOWLEDGED")
+		if len(p.Pages) != 1 || p.Pages[0].Id != second.Id || p.Page.GetTotalCount() != 2 || p.Page.GetNextPageToken() == "" {
+			t.Fatalf("first page: %v", p)
+		}
+		send("")
+		beforeInsert := list(p.Page.NextPageToken, "TRIGGERED")
+		if len(beforeInsert.Pages) != 1 || beforeInsert.Pages[0].Id != first.Id || beforeInsert.Page.GetTotalCount() != 0 || beforeInsert.Page.GetNextPageToken() != "" {
+			t.Fatalf("insert shifted the cursor: %v", beforeInsert)
+		}
+		if _, err := c.cp.AcknowledgeIncidentPage(ctx, v101AuthReq(&v1.AcknowledgeIncidentPageRequest{
+			TenantId: c.tenant, PageId: second.Id, Resolve: true, IdempotencyKey: id.NewV7(),
+		}, c.token)); err != nil {
+			t.Fatal(err)
+		}
+		if next := list(p.Page.NextPageToken, "TRIGGERED"); len(next.Pages) != 1 || next.Pages[0].Id != first.Id {
+			t.Fatalf("resolved page broke the cursor: %v", next)
+		}
+		if hist := list("", "RESOLVED"); len(hist.Pages) != 1 || hist.Pages[0].Id != second.Id || hist.Page.GetTotalCount() != 1 {
+			t.Fatalf("history: %v", hist)
+		}
+		hidden := c.ticket(t, "Provider only", v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL)
+		send(hidden.Id)
+		user := c.scim(t).do("POST", "/Users", `{"userName":"desk@tenant.example","externalId":"desk"}`, 201)["id"].(string)
+		_, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), RoleName: "Support", EngagedSubjectId: user, SpicedbRelation: "client_operator"}, c.token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, c.token = bearerOption(t, c.cp.State, user, "client_it_staff", c.tenant)
+		if vis := list("", "TRIGGERED"); len(vis.Pages) != 1 || vis.Pages[0].WorkItemId == hidden.Id || vis.Page.GetTotalCount() != 2 {
+			t.Fatalf("visibility applied after pagination: %v", vis)
+		}
+		for _, bad := range []*v1.ListIncidentPagesRequest{
+			{TenantId: c.tenant, Statuses: []string{"INVALID"}},
+			{TenantId: c.tenant, Page: &v1.PageRequest{PageToken: p.Page.NextPageToken, Offset: 1}},
+			{TenantId: c.tenant, Page: &v1.PageRequest{PageToken: "bad"}},
+		} {
+			if _, err := c.cp.ListIncidentPages(ctx, v101AuthReq(bad, c.token)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+				t.Errorf("invalid filter: %v: %v", bad, err)
+			}
 		}
 	})
 }

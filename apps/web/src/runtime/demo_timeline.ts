@@ -11,7 +11,8 @@ import {
   VisibilityTier,
 } from "@openmsp/rpc-contracts"
 import type { DemoCommand } from "./demo_commands"
-import { orderedTimeline } from "./timeline"
+import { visibleTimeline } from "./timeline"
+import { demoEventPage } from "./demo_pages"
 import type { ActivePersona, WorkItemRow } from "./openmsp_data"
 import { canViewTier, ticketAudiences } from "./visibility"
 
@@ -109,37 +110,17 @@ export function demoTimeline(
   const operations = {
     async listTimelineEntries(req) {
       const item = ticket(req.tenantId, req.workItemId)
-      const events = await orderedTimeline(
+      const events = visibleTimeline(
         entries,
         { tenantId: item.tenantId, workItemId: item.id },
         persona().role,
       )
-      const page = req.page
-      const size = Math.min(500, page?.pageSize || 100)
-      let start = page?.offset ?? 0
-      if (page?.pageToken) {
-        if (start)
-          throw new ConnectError(
-            "Cannot combine a timeline token and offset",
-            Code.InvalidArgument,
-          )
-        start = events.findIndex(({ entry }) => entry.id === page.pageToken) + 1
-        if (!start)
-          throw new ConnectError("Invalid timeline token", Code.InvalidArgument)
-      }
-      if (start < 0 || size < 0)
-        throw new ConnectError(
-          "Invalid page size or offset",
-          Code.InvalidArgument,
-        )
-      const rows = events.slice(start, start + size).map(({ entry }) => entry)
-      return {
-        entries: rows,
-        page: {
-          totalCount: page?.includeTotalCount ? BigInt(events.length) : 0n,
-          nextPageToken: start + size < events.length ? rows.at(-1)!.id : "",
-        },
-      }
+      const { rows, page } = await demoEventPage(
+        events,
+        req.page,
+        (row) => row.createdAt,
+      )
+      return { entries: rows, page }
     },
     appendTimelineEntry(req) {
       if (!req.tenantId || !req.bodyMd.trim())

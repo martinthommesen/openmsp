@@ -258,7 +258,7 @@ func TestPostgresMaintenanceReleasePagesOnce(t *testing.T) {
 	if escalated.Alarm.Version != 2 || escalated.Alarm.Id != fresh.Alarm.Id {
 		t.Fatalf("escalated: %v", escalated)
 	}
-	pages, err = cp.ListIncidentPages(t.Context(), v101AuthReq(&v1.ListIncidentPagesRequest{TenantId: tenant, StatusFilter: "TRIGGERED"}, lead))
+	pages, err = cp.ListIncidentPages(t.Context(), v101AuthReq(&v1.ListIncidentPagesRequest{TenantId: tenant, Statuses: []string{"TRIGGERED"}}, lead))
 	if err != nil || len(pages.Msg.Pages) != 1 || pages.Msg.Pages[0].AlarmId != fresh.Alarm.Id {
 		t.Fatalf("missed severity increase: %v %v", pages, err)
 	}

@@ -1,3 +1,4 @@
+import { useIncidentPages, poll } from "./useIncidentPages"
 import type {
   OpenMspClients,
   PartyRole,
@@ -17,8 +18,6 @@ import { useCommandAttempts } from "../../runtime/useCommandAttempts"
 import { usePartyRoles } from "../../runtime/usePartyRoles"
 import { tenantRows } from "../../runtime/tenant_rows"
 import { loadZonedClock } from "../../runtime/zoned_time"
-
-const poll = 10000
 
 function useRead<T>(
   scope: readonly string[],
@@ -146,16 +145,7 @@ export function useOnCall(tenant: string) {
       ).policies.filter((p) => p.tenantId === tenant && !p.archivedAt),
     true,
   )
-  const pageList = useRead(
-    scope,
-    tenant,
-    "OperationsService.ListIncidentPages",
-    async (c, signal) =>
-      (
-        await c.operations.listIncidentPages({ tenantId: tenant }, { signal })
-      ).pages.filter((p) => p.tenantId === tenant),
-    true,
-  )
+  const pageList = useIncidentPages(scope, tenant, "open")
   const clock = useQuery({
     queryKey: ["zoned-clock"],
     queryFn: loadZonedClock,
@@ -194,7 +184,6 @@ export function useOnCall(tenant: string) {
   const teams = teamList.data ?? []
   const schedules = scheduleList.data ?? []
   const policies = policyList.data ?? []
-  const pages = pageList.data ?? []
   const overrides = overrideList.data ?? []
   const people = useMemo(
     () => responderDirectory(roleList.data ?? [], scheduleList.data ?? []),
@@ -237,7 +226,7 @@ export function useOnCall(tenant: string) {
     teams,
     schedules,
     policies,
-    pages,
+    scope,
     overrides,
     people,
     teamName,

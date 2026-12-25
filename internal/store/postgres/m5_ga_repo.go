@@ -732,48 +732,6 @@ func (s *Store) GetIncidentPageWithSnapshot(ctx context.Context, sess SessionCon
 	return out, err
 }
 
-func (s *Store) GetIncidentPage(ctx context.Context, sess SessionContext, tenantID, pageID string) (*v1.IncidentPage, error) {
-	pages, err := s.listIncidentPagesInternal(ctx, sess, tenantID, "", pageID)
-	if err != nil {
-		return nil, err
-	}
-	if len(pages) == 0 {
-		return nil, pgx.ErrNoRows
-	}
-	return pages[0], nil
-}
-
-func (s *Store) ListIncidentPages(ctx context.Context, sess SessionContext, tenantID, statusFilter string) ([]*v1.IncidentPage, error) {
-	return s.listIncidentPagesInternal(ctx, sess, tenantID, statusFilter, "")
-}
-
-func (s *Store) listIncidentPagesInternal(ctx context.Context, sess SessionContext, tenantID, statusFilter, pageID string) ([]*v1.IncidentPage, error) {
-	var out []*v1.IncidentPage
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, qErr := tx.Query(ctx, `
-			SELECT `+incidentPageSelectCols+`
-			  FROM public.incident_pages
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			   AND ($2::TEXT = '' OR status = UPPER($2::TEXT))
-			   AND ($3::TEXT = '' OR id = NULLIF($3::TEXT, '')::UUID)
-			 ORDER BY triggered_at DESC
-		`, strings.TrimSpace(tenantID), strings.TrimSpace(statusFilter), strings.TrimSpace(pageID))
-		if qErr != nil {
-			return qErr
-		}
-		defer rows.Close()
-		for rows.Next() {
-			pg, sErr := scanIncidentPageFromScanner(rows)
-			if sErr != nil {
-				return sErr
-			}
-			out = append(out, pg)
-		}
-		return rows.Err()
-	})
-	return out, err
-}
-
 type PrometheusFleetMetrics struct {
 	TenantCount       int
 	WorkItemCount     int

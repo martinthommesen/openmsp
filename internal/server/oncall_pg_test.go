@@ -45,8 +45,8 @@ func TestPostgresPagingClaimCancelledBeforeSend(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	newPage := func() (*v1.IncidentPage, error) {
-		page, _, err := cp.triggerIncidentPageInternal(ctx, actor, tenant, pol, 1, "", "", v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, "Outage", "manual")
-		return page, err
+		res, err := cp.triggerIncidentPageInternal(ctx, actor, tenant, pol, 1, "", "", v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, "Outage", "manual")
+		return res.GetPage(), err
 	}
 	page, err := newPage()
 	if err != nil {
@@ -69,7 +69,7 @@ func TestPostgresPagingClaimCancelledBeforeSend(t *testing.T) {
 	req := &v1.TriggerIncidentPageRequest{ExpectedTeamVersion: 1, ExpectedPolicyVersion: pol.Version, IdempotencyKey: "cancel", TenantId: tenant, EscalationPolicyId: pol.Id}
 	rollback := errors.New("abort page creation")
 	_, err = runIdempotent(ctx, s, actor, tenant, "test-trigger", req.IdempotencyKey, req, func(writeCtx context.Context) (*v1.TriggerIncidentPageResponse, error) {
-		if _, _, err := cp.triggerIncidentPageInternal(writeCtx, actor, tenant, pol, 1, "", "", v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, "Outage", "manual"); err != nil {
+		if _, err := cp.triggerIncidentPageInternal(writeCtx, actor, tenant, pol, 1, "", "", v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, "Outage", "manual"); err != nil {
 			return nil, err
 		}
 		return nil, rollback
@@ -124,7 +124,8 @@ func TestPostgresPromotionSurvivesPolicyLookupFailure(t *testing.T) {
 	if err != nil || committed.Priority != 1 || committed.Version != ticket.Version+1 {
 		t.Fatalf("promotion was not committed: %v %v", committed, err)
 	}
-	pages, err := s.PGStore.ListIncidentPages(ctx, sess, tenant, "")
+	query := postgres.IncidentPageQuery{TenantID: tenant, Visibilities: allowedSQLVisibilities(CallerPrincipal{Role: "msp_lead"}), EventWindow: postgres.EventWindow{Limit: 2}}
+	pages, _, err := s.PGStore.QueryIncidentPages(ctx, sess, query)
 	if err != nil || len(pages) != 0 || sent.Load() != 0 {
 		t.Fatalf("incomplete page: %v %v sends=%d", pages, err, sent.Load())
 	}
@@ -137,7 +138,7 @@ func TestPostgresPromotionSurvivesPolicyLookupFailure(t *testing.T) {
 			t.Fatalf("promotion retry: %v %v", res, err)
 		}
 	}
-	pages, err = s.PGStore.ListIncidentPages(ctx, sess, tenant, "")
+	pages, _, err = s.PGStore.QueryIncidentPages(ctx, sess, query)
 	if err != nil || len(pages) != 1 || pages[0].WorkItemId != ticket.Id || pages[0].Status != "TRIGGERED" {
 		t.Fatalf("wrong pages: %v %v", pages, err)
 	}

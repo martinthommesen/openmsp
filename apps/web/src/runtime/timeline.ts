@@ -2,47 +2,30 @@ import { eventTime } from "./time"
 import type { TimelineEntry } from "@openmsp/rpc-contracts"
 import type { OidcPersonaRole } from "./persona"
 import { canViewTier, type TicketScope } from "./visibility"
-import { loadZonedClock } from "./zoned_time"
+import { orderedEvents } from "./event_time"
 
-export async function orderedTimeline(
+export function visibleTimeline(
   rows: TimelineEntry[],
   scope: TicketScope,
   role: OidcPersonaRole,
 ) {
-  const clock = await loadZonedClock()
-  const events = rows
-    .filter(
-      (e) =>
-        !!e.id &&
-        e.tenantId === scope.tenantId &&
-        e.workItemId === scope.workItemId &&
-        canViewTier(role, e.visibility),
-    )
-    .map((entry) => {
-      const t = entry.createdAt
-      const at =
-        t &&
-        clock.Instant.fromEpochNanoseconds(
-          t.seconds * 1_000_000_000n + BigInt(t.nanos),
-        )
-      return { entry, at }
-    })
-  events.sort((a, b) => {
-    if (a.at && b.at) {
-      const byTime = clock.Instant.compare(b.at, a.at)
-      if (byTime) return byTime
-    } else if (a.at || b.at) return a.at ? -1 : 1
-    return a.entry.id > b.entry.id ? -1 : a.entry.id < b.entry.id ? 1 : 0
-  })
-  return events
+  return rows.filter(
+    (e) =>
+      !!e.id &&
+      e.tenantId === scope.tenantId &&
+      e.workItemId === scope.workItemId &&
+      canViewTier(role, e.visibility),
+  )
 }
-
 export async function timelineEvents(
   rows: TimelineEntry[],
   scope: TicketScope,
   role: OidcPersonaRole,
 ) {
-  const events = await orderedTimeline(rows, scope, role)
+  const events = await orderedEvents(
+    visibleTimeline(rows, scope, role),
+    (entry) => entry.createdAt,
+  )
   return events.map(({ entry, at }) => ({
     entry,
     timestamp: at?.toString(),

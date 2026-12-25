@@ -1,3 +1,4 @@
+import { collectEvents, type EventPage } from "../runtime/event_pages"
 import { type TimelineEntry } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -79,26 +80,20 @@ const styles = stylex.create({
 })
 
 type EventRow = Awaited<ReturnType<typeof timelineEvents>>[number]
-type HistoryPage = { events: EventRow[]; next: string; total: number }
+type HistoryPage = EventPage<EventRow>
 
 function historyRows({ pages }: { pages: HistoryPage[] }) {
-  const seen = new Set<string>()
-  const ids = new Set<string>()
-  const earlier: EventRow[] = []
-  const changed = () =>
-    new Error("Ticket history changed. Refresh to try again.")
-  for (const [index, page] of pages.entries()) {
-    if (page.next && (!page.events.length || seen.has(page.next)))
-      throw changed()
-    seen.add(page.next)
-    for (const row of page.events) {
-      if (ids.has(row.entry.id)) throw changed()
-      ids.add(row.entry.id)
-      if (index > 0) earlier.push(row)
-    }
-  }
+  const { rows, total } = collectEvents(
+    pages,
+    (row) => row.entry.id,
+    "Ticket history",
+  )
   const recent = pages[0]!.events
-  return { recent, earlier, count: pages[0]!.total - recent.length }
+  return {
+    recent,
+    earlier: rows.slice(recent.length),
+    count: total - recent.length,
+  }
 }
 
 function author(entry: TimelineEntry, actorId: string) {

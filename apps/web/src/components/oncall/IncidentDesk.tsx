@@ -1,21 +1,18 @@
+import { useIncidentPages, poll } from "./useIncidentPages"
 import { timestampMs } from "@bufbuild/protobuf/wkt"
-import type {
-  IncidentPage,
-  EscalationPolicy,
-  Team,
-} from "@openmsp/rpc-contracts"
+import type { IncidentPage } from "@openmsp/rpc-contracts"
+import { alarmId } from "../../runtime/alarmActions"
+import { TicketReference } from "../TicketReference"
+import { PageForm } from "./PageForm"
+import { delivery } from "./pageDelivery"
+import { usePageTargets } from "./usePageTargets"
 import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
-import { useState, type FormEvent } from "react"
-import {
-  runWithResilientRpc,
-  usingDemoClients,
-} from "../../runtime/openmsp_data"
+import { useState, type ReactNode } from "react"
+import { runWithResilientRpc } from "../../runtime/openmsp_data"
 import { formatShift } from "../../runtime/rotation"
-import { CommandForm } from "../CommandForm"
 import { ui } from "../workspace.styles"
 import {
-  Choice,
   Outcome,
   problem,
   ReadState,
@@ -25,225 +22,6 @@ import {
 } from "./Controls"
 import { layout } from "./layout.stylex"
 import type { OnCall } from "./useOnCall"
-
-function delivery(page: IncidentPage): Feedback {
-  switch (page.deliveryStatus) {
-    case "DELIVERED":
-      return { tone: "success", message: "delivery confirmed" }
-    case "SKIPPED":
-      return { tone: "warning", message: "no notification sent" }
-    case "DELIVERY_FAILED":
-      return { tone: "warning", message: "delivery failed, retrying" }
-    default:
-      return { tone: "warning", message: "delivery pending confirmation" }
-  }
-}
-
-function destination(team: Team | undefined) {
-  if (!team) return "Team unavailable."
-  if (usingDemoClients())
-    return "Demo mode. No notification will leave this workspace."
-  return team.pagingWebhookHost
-    ? "The team webhook at " +
-        team.pagingWebhookHost +
-        " will receive this summary."
-    : "No webhook configured. This records a page without sending a notification."
-}
-
-type Selection = { policy: EscalationPolicy; team: Team | undefined }
-
-function PageForm({ data, draft }: { data: OnCall; draft: Draft }) {
-  const [feedback, notify] = useState<Feedback | null>(null)
-  const { commands, policies, policyList, tenant } = data
-  const [review, setReview] = useState<Selection | null>(null)
-  const selection = review?.policy
-  const teamFor = (id: string) => data.teams.find((t) => t.id === id)
-  function select(policy: EscalationPolicy | null) {
-    setReview(policy ? { policy, team: teamFor(policy.teamId) } : null)
-  }
-  const [summary, setSummary] = useState("")
-  const slot = "manual-page"
-  const submitting = commands.pending(slot)
-  const current = policies.find((p) => p.id === selection?.id)
-  const currentTeam = current && teamFor(current.teamId)
-  const policyChanged =
-    !!selection && (!current || current.version !== selection.version)
-  const teamChanged =
-    !!selection && currentTeam?.version !== review?.team?.version
-  const changed = policyChanged || teamChanged
-  const request = {
-    tenantId: tenant,
-    escalationPolicyId: selection?.id ?? "",
-    expectedPolicyVersion: selection?.version ?? 0n,
-    expectedTeamVersion: review?.team?.version ?? 0n,
-    summary: summary.trim(),
-    triggerReason: "manual_operator_page",
-  }
-  const retry = commands.isRetry(slot, request)
-  const ready =
-    !submitting &&
-    !!request.summary &&
-    !!selection &&
-    (retry ||
-      (!changed &&
-        !!currentTeam &&
-        request.expectedTeamVersion > 0n &&
-        data.teamList.fetchStatus !== "paused" &&
-        policyList.fetchStatus !== "paused" &&
-        selection.version > 0n &&
-        policyList.isSuccess &&
-        data.teamList.isSuccess))
-  async function send(e: FormEvent) {
-    e.preventDefault()
-    if (!ready) return
-    try {
-      const page = await commands.run(
-        slot,
-        request,
-        async (message, signal) => {
-          const response = await runWithResilientRpc(
-            "OperationsService.TriggerIncidentPage",
-            (c, s) => c.operations.triggerIncidentPage(message, { signal: s }),
-            signal,
-          )
-          const page = response.page
-          if (
-            !page?.id ||
-            page.pinnedPolicyVersion !== request.expectedPolicyVersion ||
-            page.tenantId !== tenant ||
-            page.escalationPolicyId !== request.escalationPolicyId
-          )
-            throw new Error(
-              "The page could not be confirmed. Refresh incidents before trying again.",
-            )
-          return page
-        },
-      )
-      if (!page) return
-      const outcome = delivery(page)
-      notify(
-        page.status === "RESOLVED"
-          ? { tone: "warning", message: "The incident is already resolved." }
-          : {
-              tone: outcome.tone,
-              message:
-                "Page saved for “" +
-                request.summary +
-                "”, " +
-                outcome.message +
-                ".",
-            },
-      )
-      draft.saved()
-      select(null)
-      setSummary("")
-      void data.refresh()
-    } catch (error) {
-      notify({ tone: "error", message: problem(error) })
-      void data.refresh()
-    }
-  }
-  return (
-    <section {...stylex.props(ui.panel)}>
-      <h2 {...stylex.props(ui.heading)}>Page a team</h2>
-      <ReadState name="Policies" read={policyList} />
-      {policyList.isSuccess && !policies.length && (
-        <p {...stylex.props(ui.meta)}>
-          Create an escalation policy to page a team.
-        </p>
-      )}
-      <CommandForm
-        pending={submitting}
-        onChange={() => {
-          draft.edit()
-          notify(null)
-        }}
-        onSubmit={send}
-      >
-        <Choice
-          label="Escalation Policy"
-          prompt="Choose a policy"
-          value={selection?.id ?? ""}
-          onChange={(id) => {
-            select(policies.find((p) => p.id === id) ?? null)
-          }}
-        >
-          {selection && !current && (
-            <option disabled value={selection.id}>
-              {selection.name} (unavailable)
-            </option>
-          )}
-          {policies.map((p) => (
-            <option value={p.id} key={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </Choice>
-        {selection && (
-          <div {...stylex.props(layout.preview, ui.formStack)}>
-            <strong>
-              {review?.team?.displayName || selection.teamId} · {selection.name}{" "}
-              v{selection.version.toString()}
-            </strong>
-            <span>First step · {data.target(selection.steps[0])}</span>
-            <span>{destination(review?.team)}</span>
-            {changed && (
-              <div {...stylex.props(ui.formStack)}>
-                <span {...stylex.props(layout.warning)}>
-                  {policyChanged
-                    ? "This policy changed while you were writing."
-                    : "The paging team changed while you were writing."}
-                </span>
-                <div>
-                  <Button
-                    onClick={() => {
-                      select(current ?? null)
-                      notify(null)
-                      draft.edit()
-                    }}
-                  >
-                    {current
-                      ? policyChanged
-                        ? "Review version " + current.version
-                        : "Review destination"
-                      : "Clear selection"}
-                  </Button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-        <label {...stylex.props(ui.label)}>
-          Incident Page Summary
-          <input
-            value={summary}
-            required
-            onChange={(e) => setSummary(e.currentTarget.value)}
-            {...stylex.props(ui.field)}
-          />
-        </label>
-        <Outcome value={feedback} />
-        <div {...stylex.props(ui.actions)}>
-          <Button type="submit" variant="primary" disabled={!ready}>
-            {submitting ? "Sending…" : retry ? "Retry page" : "Send page"}
-          </Button>
-          {draft.dirty && (
-            <Button
-              onClick={() => {
-                draft.saved()
-                select(null)
-                setSummary("")
-                notify(null)
-              }}
-            >
-              Clear draft
-            </Button>
-          )}
-        </div>
-      </CommandForm>
-    </section>
-  )
-}
 
 function Roster({ data }: { data: OnCall }) {
   const { roster, people, teamName, schedules } = data
@@ -324,13 +102,76 @@ function Roster({ data }: { data: OnCall }) {
   )
 }
 
+type IncidentQuery = ReturnType<typeof useIncidentPages>
+function IncidentList({
+  query,
+  entry,
+  kind,
+}: {
+  query: IncidentQuery
+  entry: (p: IncidentPage) => ReactNode
+  kind: "open" | "resolved"
+}) {
+  const unavailable = !query.isSuccess || query.fetchStatus === "paused"
+  const rows = query.data?.rows ?? []
+  return (
+    <>
+      <ReadState
+        name={kind === "open" ? "Pages" : "Resolved incidents"}
+        read={query}
+      />
+      {unavailable && rows.length > 0 && (
+        <InlineAlert
+          tone="warning"
+          message="These are the last known incident statuses. Refresh before acting."
+        />
+      )}
+      {query.isSuccess && !rows.length && (
+        <p {...stylex.props(ui.description)}>
+          No {kind} incidents for this tenant.
+        </p>
+      )}
+      {rows.length > 0 && (
+        <ul {...stylex.props(layout.list)}>{rows.map(entry)}</ul>
+      )}
+      {(query.hasNextPage || (query.data?.pageCount ?? 0) > 1) && (
+        <div {...stylex.props(ui.rowBetween)}>
+          <span role="status" {...stylex.props(ui.meta)}>
+            {rows.length} of {Math.max(rows.length, query.data?.total ?? 0)}{" "}
+            {kind} incidents
+          </span>
+          {query.hasNextPage && (
+            <Button
+              disabled={unavailable || query.isFetching}
+              onClick={() => void query.fetchNextPage({ cancelRefetch: false })}
+            >
+              {query.isFetchingNextPage
+                ? "Loading…"
+                : "Show more " + kind + " incidents"}
+            </Button>
+          )}
+        </div>
+      )}
+    </>
+  )
+}
+function ResolvedIncidents({
+  data,
+  entry,
+}: {
+  data: OnCall
+  entry: (p: IncidentPage) => ReactNode
+}) {
+  const query = useIncidentPages(data.scope, data.tenant, "resolved")
+  return <IncidentList query={query} entry={entry} kind="resolved" />
+}
+
 export function IncidentDesk({ data, draft }: { data: OnCall; draft: Draft }) {
   const [feedback, notify] = useState<Feedback | null>(null)
   const { show, dialog } = useReview(data, notify)
-  const { pageList, pages, commands } = data
-  const open = pages.filter((p) => p.status !== "RESOLVED")
-  const history = pages.filter((p) => p.status === "RESOLVED")
-  const [limit, setLimit] = useState(15)
+  const { pageList, commands } = data
+  const targets = usePageTargets(data.tenant)
+  const [showHistory, setShowHistory] = useState(false)
   async function update(
     page: IncidentPage,
     resolve: boolean,
@@ -405,17 +246,33 @@ export function IncidentDesk({ data, draft }: { data: OnCall; draft: Draft }) {
           : page.status === "TRIGGERED"
             ? "Triggered"
             : page.status
+    const ticket = targets.labels.get(page.workItemId)
     const note = delivery(page)
+    const unavailable =
+      busy || !pageList.isSuccess || pageList.fetchStatus === "paused"
     const owner = data.people.label(page.currentResponderPseudonymId)
     return (
       <li key={page.id} {...stylex.props(layout.item)}>
         <div {...stylex.props(layout.row)}>
-          <h3 {...stylex.props(layout.name, ui.grow)}>{summary}</h3>
+          <h3
+            id={`incident-${page.id}`}
+            tabIndex={-1}
+            {...stylex.props(layout.name, ui.grow)}
+          >
+            {summary}
+          </h3>
           <StatusBadge tone={done ? "neutral" : ack ? "accent" : "critical"}>
             {status}
           </StatusBadge>
         </div>
         <p {...stylex.props(layout.muted, layout.data)}>
+          {ticket && (
+            <>
+              <TicketReference id={page.workItemId} displayKey={ticket} />{" "}
+              ·{" "}
+            </>
+          )}
+          {page.alarmId && <>{alarmId({ id: page.alarmId })} · </>}
           {data.teamName(page.teamId)}
           {page.triggeredAt &&
             " · " + formatShift(timestampMs(page.triggeredAt), "UTC")}
@@ -454,7 +311,7 @@ export function IncidentDesk({ data, draft }: { data: OnCall; draft: Draft }) {
               {page.status === "TRIGGERED" && (
                 <Button
                   compact
-                  disabled={busy || !pageList.isSuccess}
+                  disabled={unavailable}
                   aria-label={"Acknowledge " + summary}
                   variant="primary"
                   onClick={() => void acknowledge(page)}
@@ -464,7 +321,7 @@ export function IncidentDesk({ data, draft }: { data: OnCall; draft: Draft }) {
               )}
               <Button
                 compact
-                disabled={busy || !pageList.isSuccess}
+                disabled={unavailable}
                 aria-label={"Resolve " + summary}
                 onClick={() =>
                   show({
@@ -475,7 +332,10 @@ export function IncidentDesk({ data, draft }: { data: OnCall; draft: Draft }) {
                       summary +
                       "” will move to history. This stops any further escalation for " +
                       data.teamName(page.teamId) +
-                      ".",
+                      "." +
+                      (page.workItemId || page.alarmId
+                        ? " Linked tickets and alarms stay open."
+                        : ""),
                     run: () => update(page, true),
                   })
                 }
@@ -494,43 +354,27 @@ export function IncidentDesk({ data, draft }: { data: OnCall; draft: Draft }) {
         <section {...stylex.props(ui.panel)}>
           <div {...stylex.props(ui.panelHeader)}>
             <h2 {...stylex.props(ui.heading)}>Open incidents</h2>
-            {pageList.isSuccess && (
-              <span {...stylex.props(ui.meta)}>Updates every 10 seconds</span>
+            {pageList.isSuccess && pageList.fetchStatus !== "paused" && (
+              <span {...stylex.props(ui.meta)}>
+                Updates every {poll / 1000} seconds
+              </span>
             )}
           </div>
           <Outcome value={feedback} />
-          <ReadState name="Pages" read={pageList} />
-          {pageList.isError && !!pages.length && (
-            <InlineAlert
-              tone="warning"
-              message="These are the last known incident statuses. Refresh before acting."
-            />
-          )}
-          {pageList.isSuccess && !open.length && (
-            <p {...stylex.props(ui.description)}>
-              No open incidents for this tenant.
-            </p>
-          )}
-          {!!open.length && (
-            <ul {...stylex.props(layout.list)}>{open.map(entry)}</ul>
-          )}
-          {!!history.length && (
-            <details {...stylex.props(layout.divided)}>
-              <summary {...stylex.props(layout.summary)}>
-                Resolved incidents ({history.length})
-              </summary>
-              <ul {...stylex.props(layout.list)}>
-                {history.slice(0, limit).map(entry)}
-              </ul>
-              {limit < history.length && (
-                <Button onClick={() => setLimit(limit + 15)}>
-                  Show more resolved incidents
-                </Button>
-              )}
-            </details>
-          )}
+          <IncidentList query={pageList} entry={entry} kind="open" />
+          <details
+            {...stylex.props(layout.divided)}
+            onToggle={(event) => setShowHistory(event.currentTarget.open)}
+          >
+            <summary {...stylex.props(layout.summary)}>
+              Resolved incidents
+            </summary>
+            {showHistory && <ResolvedIncidents data={data} entry={entry} />}
+          </details>
         </section>
-        {data.canManage && <PageForm data={data} draft={draft} />}
+        {data.canManage && (
+          <PageForm data={data} draft={draft} targets={targets} />
+        )}
       </div>
       <Roster data={data} />
       {dialog}

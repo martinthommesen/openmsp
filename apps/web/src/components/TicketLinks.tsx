@@ -4,7 +4,7 @@ import { Button, InlineAlert } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { Link } from "@tanstack/react-router"
+import { TicketReference } from "./TicketReference"
 import { useId, useMemo, useRef, useState } from "react"
 import { useShellContext } from "../router"
 import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
@@ -41,14 +41,6 @@ const styles = stylex.create({
     fontSize: "0.875rem",
     lineHeight: 1.5,
     overflowWrap: "anywhere",
-  },
-  link: {
-    display: "inline-block",
-    color: tokens.accent,
-    fontWeight: 650,
-    textUnderlineOffset: "0.2em",
-    maxInlineSize: "100%",
-    minHeight: "1.5rem",
   },
 })
 
@@ -235,14 +227,7 @@ export function TicketLinks({
             <li key={row.linkId} {...stylex.props(styles.row)}>
               <div {...stylex.props(styles.detail)}>
                 {row.label.slice(0, 1).toUpperCase() + row.label.slice(1)}{" "}
-                <Link
-                  to="/triage"
-                  search={{ item: row.id }}
-                  hash={`ticket-${row.id}`}
-                  {...stylex.props(styles.link)}
-                >
-                  {row.displayKey}
-                </Link>
+                <TicketReference id={row.id} displayKey={row.displayKey} />
                 <p {...stylex.props(ui.meta)}>{visible.get(row.id)?.title}</p>
               </div>
               <Button
