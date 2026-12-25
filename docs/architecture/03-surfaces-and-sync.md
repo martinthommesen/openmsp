@@ -47,6 +47,12 @@ The `q` parameter filters the display key, summary or SID URI. The `item` parame
 
 The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. The queue shows the next outstanding SLA. An active breach takes priority, followed by the nearest running deadline, then paused obligations. The timeline shows all metrics. Sorting by SLA compares the displayed countdown, with completed and missing timers last. Running countdowns measure time to the projected instant. A paused clock shows remaining business time. “Due now” is a local estimate. Only an explicit breach from the server turns the indicator red. The clock pauses rendering in hidden tabs and refreshes from the current instant on return.
 
+### Related tickets
+
+Use **Related tickets** in Triage to see which incidents block, duplicate, cause or mitigate each other. Each phrase describes the selected ticket. For example, if you see **Is blocked by ITEM-2**, ITEM-2 is the blocker. Follow its key to open the timeline. Following a relationship clears the queue filter, keeps the tenant selection and adds a browser history entry. Use Back to restore the original filter and ticket.
+
+Choose **Link ticket**, pick a relationship, then search for another visible ticket in the same tenant by key, ID or title. The picker shows five results at a time. Enter the full key to bring an exact match to the top. Check the sentence above the confirmation button. **Remove** previews the specific link and keeps both tickets and their histories. Retry an unconfirmed change with the original details. For cross-tenant incident coordination, use the [swarm commands](../operations/stateful-services.md#related-tickets-and-major-incident-swarms).
+
 ### Ticket visibility and refresh
 
 A requester sees public tickets they own or can view through a work item grant in their organization. A grant cannot make an internal ticket public. The ticket list, individual lookup and initial sync snapshot enforce the same visibility rules. The portal keeps its last complete list if a refresh stops early, repeats an item or changes the total between pages. Select **Refresh** to try again.

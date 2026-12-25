@@ -8,6 +8,7 @@ import { createDemoCommand } from "./demo_commands"
 import { demoAttachments } from "./demo_attachments"
 import { demoPage, demoWorkItemPage } from "./demo_pages"
 import { demoTimeline } from "./demo_timeline"
+import { demoTicketLinks } from "./demo_ticket_links"
 import { canViewTier } from "./visibility"
 import { isMspRole,isWorkspaceEligibleRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
@@ -790,6 +791,11 @@ export const createDemoFallbackClients = (
           req,
         ),
       ...timeline.operations,
+      ...demoTicketLinks(
+        roleFor,
+        (tenant) => visibleCollections([tenant]).workItems,
+        demoCommand,
+      ),
       transitionWorkItem: (req) => {
         const existing = findVisibleTicket(req.tenantId, req.workItemId)
         if (!isWorkspaceEligibleRole(hooks.getCurrentPersona().role))

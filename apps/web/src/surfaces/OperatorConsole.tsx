@@ -1,7 +1,8 @@
 import { InlineMarkdown, inline } from "../components/InlineMarkdown"
 import { TicketTimeline } from "../components/TicketTimeline"
 import { timelineKey, useTicketNotes } from "../components/useTicketNotes"
-import { isMspRole } from "../runtime/persona"
+import { TicketLinks } from "../components/TicketLinks"
+import { isMspRole, isWorkspaceEligibleRole } from "../runtime/persona"
 import { validateAmendmentDraft } from "../runtime/approval_payload"
 import {
   WorkItemKind,
@@ -143,6 +144,10 @@ const styles = stylex.create({
 })
 
 export type QueueSearch = { q?: string; item?: string }
+
+function focusLinkedTicket(heading: HTMLHeadingElement | null) {
+  if (heading && window.location.hash === "#" + heading.id) heading.focus()
+}
 
 function matchesFilter(item: WorkItemRow, query: string) {
   const needle = query.trim().toLowerCase()
@@ -590,7 +595,13 @@ export function OperatorConsole({
             {/* Pane 1: 3-Tier Timeline, SLA Controls & Verified S3 Attachments */}
             <section {...stylex.props(ui.panel)}>
               <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>
+                <h2
+                  id={`ticket-${activeWorkItem.id}`}
+                  key={activeWorkItem.id}
+                  ref={focusLinkedTicket}
+                  tabIndex={-1}
+                  {...stylex.props(ui.heading)}
+                >
                   {activeWorkItem.displayKey} Timeline
                 </h2>
                 <div {...stylex.props(ui.actions)}>
@@ -714,10 +725,25 @@ export function OperatorConsole({
               />
             </section>
 
-            <TopologyImpact
-              tenantId={activeWorkItem.tenantId}
-              uri={activeWorkItem.primaryResourceUri}
-            />
+            <div {...stylex.props(ui.formStack, ui.wrap)}>
+              {isWorkspaceEligibleRole(persona.role) && (
+                <TicketLinks
+                  key={JSON.stringify([
+                    persona.actorId,
+                    persona.role,
+                    activeWorkItem.tenantId,
+                    activeWorkItem.id,
+                  ])}
+                  ticket={activeWorkItem}
+                  tenant={tenantNameById.get(activeWorkItem.tenantId) ?? activeWorkItem.tenantId}
+                  items={scopeAuthorizedItems}
+                />
+              )}
+              <TopologyImpact
+                tenantId={activeWorkItem.tenantId}
+                uri={activeWorkItem.primaryResourceUri}
+              />
+            </div>
 
             <section
               ref={quorumSectionRef}
