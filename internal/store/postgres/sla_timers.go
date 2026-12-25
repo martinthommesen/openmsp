@@ -16,11 +16,11 @@ import (
 
 // Both the monitor and commands take the parent lock before reading timers.
 // A policy revision has no effect on tickets with no assigned policy.
-func ticketClockTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem) (sla.Clock, error) {
-	if wi.SlaPolicyId == "" {
+func ticketClockTx(ctx context.Context, tx pgx.Tx, tenant, policy string) (sla.Clock, error) {
+	if policy == "" {
 		return sla.Clock{}, nil
 	}
-	pol, cal, err := resolveSLAScheduleTx(ctx, tx, wi.TenantId, wi.SlaPolicyId)
+	pol, cal, err := resolveSLAScheduleTx(ctx, tx, tenant, policy)
 	if err != nil {
 		return sla.Clock{}, err
 	}
@@ -53,19 +53,26 @@ func saveTimerTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, t *v1.SlaTimer
 	return nil
 }
 
-func advanceTicketClockTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, now time.Time) error {
+func advanceTicketClockTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, previousPolicy string, now time.Time) error {
 	if len(wi.SlaTimers) == 0 {
 		return nil
 	}
-	clock, err := ticketClockTx(ctx, tx, wi)
+	clock, err := ticketClockTx(ctx, tx, wi.TenantId, wi.SlaPolicyId)
 	if err != nil {
 		return err
+	}
+	previous := clock
+	if previousPolicy != wi.SlaPolicyId {
+		previous, err = ticketClockTx(ctx, tx, wi.TenantId, previousPolicy)
+		if err != nil {
+			return err
+		}
 	}
 	for _, timer := range wi.SlaTimers {
 		if timer.CompletedAt != nil {
 			continue
 		}
-		clock.Advance(timer, wi.LifecycleState, now)
+		clock.AdvanceFrom(timer, wi.LifecycleState, now.Truncate(time.Microsecond), previous.Calendar)
 		if err := saveTimerTx(ctx, tx, wi, timer); err != nil {
 			return err
 		}
@@ -147,7 +154,7 @@ func (s *Store) AdvanceTenantSLATimersFromCursor(
 				for _, wi := range tickets {
 					clock, ok := clocks[wi.SlaPolicyId]
 					if !ok {
-						clock, err = ticketClockTx(ctx, tx, wi)
+						clock, err = ticketClockTx(ctx, tx, wi.TenantId, wi.SlaPolicyId)
 						if err != nil {
 							return err
 						}
@@ -178,7 +185,7 @@ func (s *Store) AdvanceTenantSLATimersFromCursor(
 }
 
 func (s *Store) tickTicketTx(ctx context.Context, tx pgx.Tx, wi *v1.WorkItem, clock sla.Clock, now time.Time, actor string, delivery func(sla.Escalation) ([]byte, error)) ([]sla.Escalation, error) {
-	step := clock.Tick(wi, now)
+	step := clock.Tick(wi, now.Truncate(time.Microsecond))
 	for _, timer := range step.Updated {
 		if err := saveTimerTx(ctx, tx, wi, timer); err != nil {
 			return nil, err

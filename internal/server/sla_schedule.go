@@ -68,7 +68,33 @@ func (s *State) resolveSLA(ctx context.Context, sess postgres.SessionContext, te
 	return newSLASchedule(policy, calendar)
 }
 
-func (s slaSchedule) initialTimers(kind v1.WorkItemKind, priority int32, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
+func (s *State) changeTicketPolicy(ctx context.Context, sess postgres.SessionContext, wi *v1.WorkItem, next string) error {
+	if wi.SlaPolicyId == next {
+		return nil
+	}
+	var schedule slaSchedule
+	if next != "" {
+		var err error
+		schedule, err = s.resolveSLA(ctx, sess, wi.TenantId, next)
+		if err != nil {
+			return err
+		}
+	}
+	// PostgreSQL reads the latest timers under the ticket lock in UpdateWorkItemCAS.
+	if s.PGStore == nil {
+		previous, err := s.workItemSLA(ctx, sess, wi)
+		if err != nil {
+			return err
+		}
+		for _, timer := range wi.SlaTimers {
+			schedule.clock.AdvanceFrom(timer, wi.LifecycleState, wi.UpdatedAt.AsTime(), previous.clock.Calendar)
+		}
+	}
+	wi.SlaPolicyId = next
+	return nil
+}
+
+func (s slaSchedule) initialTimers(kind v1.WorkItemKind, priority int32, state string, now *timestamppb.Timestamp) []*v1.SlaTimerSnapshot {
 	baseNow := time.Now().UTC().Truncate(time.Second)
 	if now != nil {
 		baseNow = now.AsTime().UTC().Truncate(time.Second)
@@ -109,7 +135,9 @@ func (s slaSchedule) initialTimers(kind v1.WorkItemKind, priority int32, now *ti
 		if seconds <= 0 {
 			return
 		}
-		out = append(out, &v1.SlaTimerSnapshot{MetricKind: kind, TargetDurationSecs: seconds, ClockRunning: true, LastResumedAt: resumedProto, ProjectedBreachAt: s.clock.Project(baseNow, seconds)})
+		timer := &v1.SlaTimerSnapshot{MetricKind: kind, TargetDurationSecs: seconds, ClockRunning: true, LastResumedAt: resumedProto}
+		s.clock.Advance(timer, state, baseNow)
+		out = append(out, timer)
 	}
 	addTimer("first_response", bestRule.GetResponseTargetSecs())
 	addTimer("resolution", bestRule.GetResolutionTargetSecs())

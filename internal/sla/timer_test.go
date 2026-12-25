@@ -60,3 +60,28 @@ func TestCalendarChangePublishesOneRevisedDeadline(t *testing.T) {
 		t.Error("redundant clock notification")
 	}
 }
+
+func TestPauseAtDeadlineStillEscalatesOnce(t *testing.T) {
+	start := time.Date(2026, 11, 16, 16, 0, 0, 0, time.UTC)
+	deadline := start.Add(time.Hour)
+	for _, elapsed := range []time.Duration{time.Hour - time.Second, time.Hour, time.Hour + time.Second} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			c := Clock{}
+			timer := &v1.SlaTimerSnapshot{MetricKind: "resolution", ClockRunning: true, LastResumedAt: timestamppb.New(start), TargetDurationSecs: 3600, ProjectedBreachAt: timestamppb.New(deadline)}
+			wi := &v1.WorkItem{LifecycleState: "AWAITING_CLIENT_SIGN_OFF", SlaTimers: []*v1.SlaTimerSnapshot{timer}}
+			// The command records the pause before the monitor observes it.
+			c.Advance(timer, wi.LifecycleState, start.Add(elapsed))
+			step := c.Tick(wi, deadline.Add(time.Minute))
+			if elapsed < time.Hour {
+				if len(step.Escalations) != 0 || timer.Breached || timer.ProjectedBreachAt != nil {
+					t.Errorf("premature warning or stale deadline during a hold: %v", timer)
+				}
+			} else if len(step.Escalations) != 1 || step.Escalations[0].ThresholdKind != "breached" || !step.Notify || len(step.Updated) != 1 || !timer.Breached || !step.Escalations[0].ProjectedBreachAt.Equal(deadline) {
+				t.Errorf("lost breach when entering a hold: %v, %v", timer, step)
+			}
+			if again := c.Tick(wi, deadline.Add(2*time.Hour)); again.Notify || len(again.Escalations) != 0 || len(again.Updated) != 0 {
+				t.Errorf("duplicate hold update: %v", again)
+			}
+		})
+	}
+}

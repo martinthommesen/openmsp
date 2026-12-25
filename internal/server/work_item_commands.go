@@ -93,7 +93,7 @@ func (s *ControlPlaneServer) prepareWorkItem(ctx context.Context, sess postgres.
 		CustomFieldsJson:       msg.CustomFieldsJson,
 		SlaPolicyId:            schedule.policy.GetId(),
 		OrderItems:             orderItems,
-		SlaTimers:              schedule.initialTimers(msg.Kind, rules.priority, now),
+		SlaTimers:              schedule.initialTimers(msg.Kind, rules.priority, initialState, now),
 		PlannedStartAt:         msg.PlannedStartAt,
 		PlannedEndAt:           msg.PlannedEndAt,
 		ChangeType:             msg.ChangeType,
@@ -253,15 +253,6 @@ func (s *ControlPlaneServer) applyWorkItemEdit(ctx context.Context, sess postgre
 			return err
 		}
 	}
-	if m.SlaPolicyId != nil {
-		policy := strings.TrimSpace(*m.SlaPolicyId)
-		if policy != "" {
-			if _, err = s.State.resolveSLA(ctx, sess, wi.TenantId, policy); err != nil {
-				return err
-			}
-		}
-		wi.SlaPolicyId = policy
-	}
 	if m.CustomFieldsJson != nil {
 		wi.CustomFieldsJson, err = s.validateUpdatedWorkItemCustomFields(ctx, sess, wi, *m.CustomFieldsJson)
 		if err != nil {
@@ -311,7 +302,13 @@ func (s *ControlPlaneServer) applyWorkItemEdit(ctx context.Context, sess postgre
 		wi.ImpactedCfsUris = append([]string(nil), m.ReplaceImpactedCfsUris...)
 	}
 	wi.UpdatedAt = timestamppb.Now()
-	return validateWorkDates(wi)
+	if err := validateWorkDates(wi); err != nil {
+		return err
+	}
+	if m.SlaPolicyId != nil {
+		return s.State.changeTicketPolicy(ctx, sess, wi, strings.TrimSpace(*m.SlaPolicyId))
+	}
+	return nil
 }
 
 func (s *ControlPlaneServer) editWorkItem(ctx context.Context, caller CallerPrincipal, tenantID string, m *v1.UpdateWorkItemRequest) (*v1.WorkItem, *v1.AuditSeal, error) {

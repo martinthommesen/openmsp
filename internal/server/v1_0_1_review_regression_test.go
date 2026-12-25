@@ -997,7 +997,7 @@ func TestV101Regression_B11_B12_B13_B14_B18_StreamingRingWebhookAndSLA(t *testin
 	if scheduleErr != nil {
 		t.Fatal(scheduleErr)
 	}
-	timers := schedule.initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, timestamppb.New(fri1630))
+	timers := schedule.initialTimers(v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, 1, "OPEN", timestamppb.New(fri1630))
 	if len(timers) != 1 || !timers[0].ProjectedBreachAt.AsTime().UTC().Equal(wantMon0830) {
 		t.Fatalf("B18: initial projected breach mismatch: got %+v want %v", timers, wantMon0830)
 	}

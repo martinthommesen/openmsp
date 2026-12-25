@@ -128,7 +128,9 @@ A new ticket uses the selected policy's business hours and holidays immediately.
 
 Use local 24-hour `HH:MM` for each window. Day 1 is Monday and 7 is Sunday. An end earlier than the start crosses midnight. Use `00:00` to `24:00` for a full day. Windows that overlap count once. Holidays exclude their entire local date, including the early hours of a shift started the day before. A repeated hour counts twice and a skipped hour contributes no time. An empty window list keeps the whole week open except for holidays.
 
-Monitoring recalculates open deadlines using the current calendar. Changing it preserves previously accumulated seconds and applies the new hours from the last recorded clock position. Configure specific pause states when only some holds should suspend the clock. An empty list uses all holds. Completion freezes the result even if the ticket reopens. A timer reaching its target exactly is breached.
+Changing the policy on a ticket preserves the original target and charges elapsed business time to the previous calendar through the edit. The new hours and pause rules take effect immediately. Set `sla_policy_id` to an empty string to switch that ticket to continuous time. Editing a shared calendar in place takes effect at the next observation from the last recorded clock position.
+
+An empty pause list uses all holds. Explicit pause states also apply when a ticket first opens. A hold before the deadline suspends the projection until the timer resumes. At or after the deadline the monitor records a breach once, even if the ticket just entered a hold. Completion freezes the result even when the ticket reopens.
 
 Before switching releases, stop the old writers, let the relay catch up and reload open consoles. The relay and console use complete, per-ticket timer snapshots at the ticket’s version. A stale local projection without these fields requires a fresh snapshot.
 

@@ -419,13 +419,13 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 	)
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		var curVersion int64
-		var oldState string
+		var oldState, previousPolicy string
 		if qErr := tx.QueryRow(ctx, `
-			SELECT version, lifecycle_state
+			SELECT version, lifecycle_state, COALESCE(sla_policy_id::text,'')
 			  FROM public.work_items
 			 WHERE tenant_id = $1::UUID AND id = $2::UUID
 			 FOR UPDATE
-		`, in.WorkItem.TenantId, in.WorkItem.Id).Scan(&curVersion, &oldState); qErr != nil {
+		`, in.WorkItem.TenantId, in.WorkItem.Id).Scan(&curVersion, &oldState, &previousPolicy); qErr != nil {
 			return qErr
 		}
 		if curVersion != in.ExpectedVersion {
@@ -441,8 +441,8 @@ func (s *Store) UpdateWorkItemCAS(ctx context.Context, sess SessionContext, in U
 		if err := hydrateTimersTx(ctx, tx, []string{wi.Id}, map[string]*v1.WorkItem{wi.Id: wi}); err != nil {
 			return err
 		}
-		if FromSQLLifecycleState(oldState) != wi.LifecycleState {
-			if err := advanceTicketClockTx(ctx, tx, wi, time.Now().UTC()); err != nil {
+		if FromSQLLifecycleState(oldState) != wi.LifecycleState || previousPolicy != wi.SlaPolicyId {
+			if err := advanceTicketClockTx(ctx, tx, wi, previousPolicy, time.Now().UTC()); err != nil {
 				return err
 			}
 		}
@@ -567,7 +567,7 @@ func (s *Store) TransitionServiceOrderItemCAS(
 		if resolvedAt != nil {
 			wi.ResolvedAt = timestamppb.New(*resolvedAt)
 		}
-		if err := advanceTicketClockTx(ctx, tx, wi, updAt); err != nil {
+		if err := advanceTicketClockTx(ctx, tx, wi, wi.SlaPolicyId, updAt); err != nil {
 			return err
 		}
 

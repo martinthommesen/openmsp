@@ -67,6 +67,12 @@ func (c Clock) Project(from time.Time, remaining int32) *timestamppb.Timestamp {
 // state. It reports state changes that need a delta apart from escalations.
 // Completed intervals are immutable even when a ticket later reopens.
 func (c Clock) Advance(t *v1.SlaTimerSnapshot, state string, now time.Time) bool {
+	return c.AdvanceFrom(t, state, now, c.Calendar)
+}
+
+// AdvanceFrom charges the unobserved interval to the previous calendar.
+// Only time from the handoff onward follows the new clock and pause rules.
+func (c Clock) AdvanceFrom(t *v1.SlaTimerSnapshot, state string, now time.Time, previous Calendar) bool {
 	if t == nil || t.CompletedAt != nil {
 		return false
 	}
@@ -84,7 +90,7 @@ func (c Clock) Advance(t *v1.SlaTimerSnapshot, state string, now time.Time) bool
 			instant = from
 			now = from
 		}
-		delta := c.Calendar.ActiveSeconds(from, instant)
+		delta := previous.ActiveSeconds(from, instant)
 		t.AccumulatedActiveSecs = int32(min(int64(math.MaxInt32), int64(t.AccumulatedActiveSecs)+int64(delta)))
 	} else if t.PausedAt != nil && instant.Before(t.PausedAt.AsTime()) {
 		now = t.PausedAt.AsTime()
@@ -100,6 +106,11 @@ func (c Clock) Advance(t *v1.SlaTimerSnapshot, state string, now time.Time) bool
 	}
 	t.ClockRunning = !paused
 	if paused {
+		// A future deadline is unknown until the timer resumes. Keep
+		// the original instant when this interval already crossed it.
+		if t.AccumulatedActiveSecs < t.TargetDurationSecs {
+			t.ProjectedBreachAt = nil
+		}
 		t.PausedAt = timestamppb.New(now)
 		return true
 	}
@@ -116,7 +127,7 @@ func (c Clock) Advance(t *v1.SlaTimerSnapshot, state string, now time.Time) bool
 // claimThreshold advances warning flags once, in order of severity. If one
 // tick crosses multiple thresholds, only the most urgent alert is delivered.
 func claimThreshold(t *v1.SlaTimerSnapshot) string {
-	if t == nil || !t.ClockRunning || t.CompletedAt != nil || t.Breached || t.TargetDurationSecs <= 0 {
+	if t == nil || t.CompletedAt != nil || t.Breached || t.TargetDurationSecs <= 0 {
 		return ""
 	}
 	pct, target := 100*int64(t.AccumulatedActiveSecs), int64(t.TargetDurationSecs)
@@ -124,6 +135,9 @@ func claimThreshold(t *v1.SlaTimerSnapshot) string {
 	case pct >= 100*target:
 		t.Warned_75Pct, t.Warned_90Pct, t.Breached = true, true, true
 		return "breached"
+	case !t.ClockRunning:
+		// A hold postpones warnings, but cannot reverse a breach.
+		return ""
 	case pct >= 90*target && !t.Warned_90Pct:
 		t.Warned_75Pct, t.Warned_90Pct = true, true
 		return "warned_90"
@@ -168,11 +182,11 @@ func (c Clock) Tick(wi *v1.WorkItem, now time.Time) TickResult {
 			continue
 		}
 		changed := c.Advance(t, wi.LifecycleState, now)
-		if !t.ClockRunning && !changed {
+		threshold := claimThreshold(t)
+		if !t.ClockRunning && !changed && threshold == "" {
 			continue
 		}
 		step.Updated = append(step.Updated, t)
-		threshold := claimThreshold(t)
 		step.Notify = step.Notify || changed || threshold != ""
 		if threshold != "" {
 			step.Escalations = append(step.Escalations, Escalation{

@@ -1,13 +1,17 @@
 package server
 
 import (
+	"fmt"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -89,6 +93,100 @@ func TestTransitionAccountsForElapsedBusinessTimeBeforeCompletion(t *testing.T) 
 			applyWorkItemStateTransitionTimers(wi, "CLOSED", "", nil, timestamppb.New(start.AddDate(0, 1, 0)), slaSchedule{})
 			if !timer.CompletedAt.AsTime().Equal(now.AsTime()) {
 				t.Fatal("later close moved the completion into the next month")
+			}
+		})
+	}
+}
+
+func TestTicketPolicyHandoff(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{false: "memory", true: "postgres"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			// Exactly one working hour has elapsed since the last observation.
+			// Pick a weekday far enough from today to be independent of midnight.
+			start := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -5)
+			day := int(start.Weekday()) + 1
+			cal, err := c.cp.UpsertBusinessCalendar(ctx, v101AuthReq(&v1.UpsertBusinessCalendarRequest{
+				TenantId: c.tenant, IdempotencyKey: id.NewV7(), Name: "Settlement", IanaTimezone: "UTC",
+				WeeklyWindowsJson: fmt.Sprintf(`[{"days":[%d],"start":"08:00","end":"09:00"}]`, day),
+			}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := func(name, calendar string, paused ...string) string {
+				t.Helper()
+				p, err := c.cp.UpsertSlaPolicy(ctx, v101AuthReq(&v1.UpsertSlaPolicyRequest{
+					TenantId: c.tenant, IdempotencyKey: id.NewV7(), Name: name, CalendarId: calendar, PauseOnStates: paused,
+					TargetRules: []*v1.SlaTargetRule{{ResolutionTargetSecs: 10800}},
+				}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p.Msg.SlaPolicy.Id
+			}
+			office := policy("One hour", cal.Msg.Calendar.Id)
+			hold := policy("Wait for acknowledgement", "", "OPEN")
+			create := func(policy string) *v1.WorkItem {
+				t.Helper()
+				r, err := c.cp.CreateWorkItem(ctx, v101AuthReq(&v1.CreateWorkItemRequest{
+					TenantId: c.tenant, IdempotencyKey: id.NewV7(), Title: "Transfer failed", SlaPolicyId: policy,
+				}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return r.Msg.WorkItem
+			}
+			wi := create(office)
+			if pg {
+				conn, err := pgx.Connect(ctx, os.Getenv("OPENMSP_TEST_PG_ADMIN_DSN"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close(ctx)
+				if _, err := conn.Exec(ctx, `UPDATE public.work_item_sla_timers SET last_resumed_at=$1, accumulated_active_secs=80 WHERE tenant_id=$2 AND work_item_id=$3`, start, c.tenant, wi.Id); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				st := c.cp.State
+				st.mu.Lock()
+				timer := st.workItems[wi.Id].SlaTimers[0]
+				timer.LastResumedAt = timestamppb.New(start)
+				timer.AccumulatedActiveSecs = 80
+				st.mu.Unlock()
+			}
+			choose := func(next string) *v1.SlaTimerSnapshot {
+				t.Helper()
+				resp, err := c.cp.UpdateWorkItem(ctx, v101AuthReq(&v1.UpdateWorkItemRequest{
+					TenantId: c.tenant, WorkItemId: wi.Id, IdempotencyKey: id.NewV7(), ExpectedVersion: wi.Version, SlaPolicyId: &next,
+				}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				wi = resp.Msg.WorkItem
+				read, err := c.cp.GetWorkItem(ctx, v101AuthReq(&v1.GetWorkItemRequest{TenantId: c.tenant, IdOrDisplayKey: wi.Id}, c.token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wi.SlaPolicyId != next || len(wi.SlaTimers) != 1 || !proto.Equal(wi.SlaTimers[0], read.Msg.WorkItem.SlaTimers[0]) {
+					t.Fatalf("handoff response %v, read back %v", wi.SlaTimers, read.Msg.WorkItem.SlaTimers)
+				}
+				return wi.SlaTimers[0]
+			}
+			running := choose("")
+			if !running.ClockRunning || running.AccumulatedActiveSecs != 3680 || running.TargetDurationSecs != 10800 || running.ProjectedBreachAt.AsTime().Sub(running.LastResumedAt.AsTime()) != 7120*time.Second {
+				t.Errorf("handoff to continuous clock: %v", running)
+			}
+			paused := choose(hold)
+			if paused.ClockRunning || paused.PausedAt == nil || paused.AccumulatedActiveSecs < 3680 {
+				t.Errorf("new pause rule not applied: %v", paused)
+			}
+			resumed := choose(office)
+			if !resumed.ClockRunning || resumed.PausedAt != nil || resumed.AccumulatedActiveSecs != paused.AccumulatedActiveSecs || !resumed.ProjectedBreachAt.AsTime().After(resumed.LastResumedAt.AsTime()) {
+				t.Errorf("resumed timer: %v", resumed)
+			}
+			if fresh := create(hold).SlaTimers[0]; fresh.ClockRunning || fresh.PausedAt == nil || fresh.AccumulatedActiveSecs != 0 {
+				t.Errorf("opening pause rule not applied: %v", fresh)
 			}
 		})
 	}
