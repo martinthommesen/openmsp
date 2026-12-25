@@ -7,11 +7,16 @@ import { demoKnowledge } from "./demo_knowledge"
 import { demoTopology } from "./demo_topology"
 import { createDemoCommand } from "./demo_commands"
 import { demoAttachments } from "./demo_attachments"
-import { demoPage, demoWorkItemPage } from "./demo_pages"
-import { demoTimeline } from "./demo_timeline"
+import { demoPage } from "./demo_pages"
+import {
+  canReadTicket,
+  demoTickets,
+  resolutionTimer,
+  toWorkItemProto,
+  type DemoWorkItem,
+} from "./demo_tickets"
 import { demoTicketLinks } from "./demo_ticket_links"
-import { canViewTier } from "./visibility"
-import { isMspRole,isWorkspaceEligibleRole } from "./persona"
+import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
 import { usageStatementSchema, validBillingPeriod } from "./usage_statement"
 import { validateAmendmentDraft } from "./approval_payload"
@@ -53,7 +58,6 @@ import {
   PolicyOutcome,
   ScopeCollectionCursorSchema,
   SeverityLevel,
-  SlaTimerSnapshotSchema,
   SyncService,
   TenantStatus,
   type TenantUsageStatement,
@@ -62,16 +66,12 @@ import {
   VisibilityTier,
   type WebhookDeliveryRecord,
   WorkItemKind,
-  WorkItemSchema,
 } from "@openmsp/rpc-contracts"
 
-import { remainingSeconds, type SlaTimer } from "./sla"
-import { isTerminalWorkItemState } from "./openmsp_data"
 import type {
   ActivePersona,
   AlarmRow,
   ApprovalRow,
-  WorkItemRow,
 } from "./openmsp_data"
 
 export const DEMO_STORE_EPOCH_ID = "2fd10e94-85e4-57bf-9f5c-3ad607257828"
@@ -79,27 +79,6 @@ export const DEMO_STORE_EPOCH_ID = "2fd10e94-85e4-57bf-9f5c-3ad607257828"
 const paymentsBinding = "23a9df4b-1b4c-5f0d-8e1a-500000000101"
 export const DEMO_INITIAL_APPROVAL_PAYLOAD =
   '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
-
-function resolutionTimer(
-  targetSeconds: number,
-  remaining: number,
-  running: boolean,
-): SlaTimer {
-  return {
-    metric: "resolution",
-    targetSeconds,
-    remainingSeconds: remaining,
-    deadlineMs: running ? Date.now() + remaining * 1000 : null,
-    completedMs: null,
-    breached: false,
-  }
-}
-
-type DemoWorkItem = WorkItemRow & {
-  readonly requesterPseudonymId: string
-  readonly assigneePseudonymId?: string
-  readonly slaPolicyId?: string
-}
 
 export const SEEDED_WORK_ITEMS: ReadonlyArray<DemoWorkItem> = [
   {
@@ -371,11 +350,9 @@ export const createDemoFallbackClients = (
     )
     const permitted = (item: { tenantId: string }) => tenants.has(item.tenantId)
     const requester = persona.role === "client_requester"
-    const workItems = Array.from(localWorkItems.values()).filter((wi) => {
-      if (!permitted(wi)) return false
-      return canViewTier(persona.role,wi.visibility) &&
-        (!requester || wi.requesterPseudonymId===persona.actorId)
-    })
+    const workItems = Array.from(localWorkItems.values()).filter(
+      (wi) => permitted(wi) && canReadTicket(persona, wi),
+    )
     return {
       tenants,
       workItems,
@@ -392,7 +369,6 @@ export const createDemoFallbackClients = (
     if (!found) throw new ConnectError("Ticket not found", Code.NotFound)
     return found
   }
-  let nextTicket = 3000
   const localApprovals = new Map(
     SEEDED_APPROVALS.map((apr) => [
       apr.id,
@@ -440,7 +416,6 @@ export const createDemoFallbackClients = (
     },
   ]
   const demoCommand = createDemoCommand(hooks.getCurrentPersona)
-  const timeline = demoTimeline(hooks.getCurrentPersona,findVisibleTicket,demoCommand)
   const roleFor = (tenantId: string) =>
     activeOrganizations().some((tenant) => tenant.id === tenantId)
       ? hooks.getCurrentPersona().role : undefined
@@ -669,42 +644,6 @@ export const createDemoFallbackClients = (
     },
   )
 
-  const toWorkItemProto = (row: DemoWorkItem) =>
-    create(WorkItemSchema, {
-      id: row.id,
-      tenantId: row.tenantId,
-      displayKey: row.displayKey,
-      kind: row.kind,
-      title: row.title,
-      descriptionTokenizedMd: row.descriptionMd,
-      lifecycleState: row.lifecycleState,
-      severity: row.severity,
-      priority: row.priority,
-      visibility: row.visibility,
-      assignedTeamId: row.assignedTeamId,
-      requesterPseudonymId: row.requesterPseudonymId,
-      assigneePseudonymId: row.assigneePseudonymId ?? "",
-      primaryResourceUri: row.primaryResourceUri,
-      impactedCfsUris: [...row.impactedCfsUris],
-      orderItems: [...row.orderItems],
-      version: row.version,
-      slaPolicyId: row.slaPolicyId ?? "",
-      slaTimers: row.slaTimers.map((t) =>
-        create(SlaTimerSnapshotSchema, {
-          metricKind: t.metric,
-          targetDurationSecs: t.targetSeconds,
-          accumulatedActiveSecs:
-            t.targetSeconds - remainingSeconds(t, Date.now()),
-          clockRunning: t.deadlineMs !== null,
-          projectedBreachAt:
-            t.deadlineMs === null ? undefined : timestampFromMs(t.deadlineMs),
-          completedAt:
-            t.completedMs === null ? undefined : timestampFromMs(t.completedMs),
-          breached: t.breached,
-        }),
-      ),
-    })
-
   const transport = createRouterTransport(({ service }) => {
     service(PartyService, {
       getProvider: () => ({
@@ -789,137 +728,23 @@ export const createDemoFallbackClients = (
     ))
 
     service(OperationsService, {
-      getWorkItem: (req) => ({
-        workItem: toWorkItemProto(
-          findVisibleTicket(req.tenantId, req.idOrDisplayKey),
-        ),
+      ...demoTickets({
+        persona: hooks.getCurrentPersona,
+        roleFor,
+        rows: localWorkItems,
+        teams: localTeams,
+        visible: (tenants) => visibleCollections(tenants).workItems,
+        find: findVisibleTicket,
+        assign: sla.assign,
+        resolve: onCall.resolve,
+        command: demoCommand,
       }),
-      listWorkItems: (req) =>
-        demoWorkItemPage(
-          visibleCollections(req.tenantIds).workItems.map(toWorkItemProto),
-          req,
-        ),
-      ...timeline.operations,
       ...localAlarms.operations,
       ...demoTicketLinks(
         roleFor,
         (tenant) => visibleCollections([tenant]).workItems,
         demoCommand,
       ),
-      transitionWorkItem: (req) => {
-        const existing = findVisibleTicket(req.tenantId, req.workItemId)
-        if (!isWorkspaceEligibleRole(hooks.getCurrentPersona().role))
-          throw new ConnectError(
-            "Only operators can change ticket status.",
-            Code.PermissionDenied,
-          )
-        return demoCommand(req, () => {
-          if (
-            req.expectedVersion > 0n &&
-            existing.version !== req.expectedVersion
-          ) {
-            throw new ConnectError(
-              `Work item version conflict: expected ${req.expectedVersion}, current ${existing.version}`,
-              Code.Aborted,
-            )
-          }
-          if (existing.kind === WorkItemKind.SERVICE_ORDER)
-            throw new ConnectError(
-              "Fulfillment manages order status.",
-              Code.FailedPrecondition,
-            )
-          const lifecycleState = req.targetLifecycleState
-          const terminal = isTerminalWorkItemState(lifecycleState)
-          const paused =
-            lifecycleState.startsWith("AWAITING_") ||
-            lifecycleState.startsWith("WAITING_")
-          const now = Date.now()
-          const updated: DemoWorkItem = {
-            ...existing,
-            lifecycleState,
-            slaTimers: existing.slaTimers.map((t) => {
-              if (t.completedMs !== null) return t
-              const remaining = remainingSeconds(t, now)
-              return {
-                ...t,
-                remainingSeconds: remaining,
-                completedMs: terminal ? now : null,
-                breached: t.breached || remaining === 0,
-                deadlineMs:
-                  terminal || paused
-                    ? null
-                    : (t.deadlineMs ?? now + remaining * 1000),
-              }
-            }),
-            version: existing.version + 1n,
-          }
-          timeline.transition(existing, req)
-          if (terminal)
-            onCall.resolve({tenantId: existing.tenantId, workItemId: existing.id})
-          localWorkItems.set(updated.id, updated)
-          return { workItem: toWorkItemProto(updated) }
-        })
-      },
-      createWorkItem: (req) => {
-        const actor = hooks.getCurrentPersona()
-        if (!activeOrganizations().some((t) => t.id === req.tenantId))
-          throw new ConnectError(
-            "Choose an accessible organization.",
-            Code.PermissionDenied,
-          )
-        const operator = isMspRole(actor.role)
-        if (
-          actor.role === "client_requester" &&
-          req.visibility &&
-          req.visibility !== VisibilityTier.PUBLIC_REQUESTER
-        )
-          throw new ConnectError(
-            "Requesters can open public tickets only.",
-            Code.PermissionDenied,
-          )
-        const id = newUuidV7()
-        const displayKey = `${req.kind === WorkItemKind.SERVICE_ORDER ? "ORD" : "INC"}-${nextTicket++}`
-        const { slaPolicyId, targets } = sla.assign(
-          req.tenantId,
-          req.slaPolicyId,
-          req.kind,
-          req.priority || 3,
-        )
-        const created: DemoWorkItem = {
-          id,
-          displayKey,
-          tenantId: req.tenantId,
-          kind: req.kind,
-          title: req.title,
-          descriptionMd: req.descriptionMd,
-          lifecycleState: "OPEN",
-          severity: req.severity || SeverityLevel.MINOR,
-          priority: req.priority || 3,
-          visibility: req.visibility || VisibilityTier.PUBLIC_REQUESTER,
-          requesterPseudonymId:
-            operator && req.requesterPseudonymId
-              ? req.requesterPseudonymId
-              : actor.actorId,
-          assignedTeamId: operator ? req.assignedTeamId : "",
-          assigneePseudonymId: operator ? req.assigneePseudonymId : "",
-          primaryResourceUri:
-            req.primaryResourceUri || req.impactedCfsUris[0] || "",
-          impactedCfsUris: [...req.impactedCfsUris],
-          slaPolicyId,
-          slaTimers: targets.map(({ metric, seconds }) => ({
-            ...resolutionTimer(seconds, seconds, true),
-            metric,
-          })),
-          orderItems: req.orderItems.map(({ itemCode, orderAction }) => ({
-            itemCode,
-            orderAction,
-            itemState: "ACKNOWLEDGED",
-          })),
-          version: 1n,
-        }
-        localWorkItems.set(id, created)
-        return { workItem: toWorkItemProto(created) }
-      },
       ...demoAttachments(
         hooks.getCurrentPersona,
         findVisibleTicket,

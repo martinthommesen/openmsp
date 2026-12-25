@@ -1,6 +1,6 @@
 import { timestampFromMs } from "@bufbuild/protobuf/wkt"
 import { Code } from "@connectrpc/connect"
-import { DEMO_IDS, WorkItemKind } from "@openmsp/rpc-contracts"
+import { DEMO_IDS, OrderItemAction, WorkItemKind } from "@openmsp/rpc-contracts"
 import { it, expect } from "vitest"
 import { createDemoFallbackClients } from "../src/runtime/demo_fixtures"
 import { PERSONA_PRESETS } from "../src/runtime/openmsp_data"
@@ -138,6 +138,13 @@ it("edits once, retains the winning version and enforces references in the demo"
     kind: WorkItemKind.SERVICE_ORDER,
     priority: 1,
     title: "Review",
+    orderItems: [
+      {
+        itemCode: "account",
+        orderAction: OrderItemAction.ADD,
+        blueprintId: "account",
+      },
+    ],
   })
   expect(workItem?.slaPolicyId).toBe(slaPolicy?.id)
   expect(

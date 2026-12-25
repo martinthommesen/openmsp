@@ -89,3 +89,70 @@ it("keeps a requester scoped to their own tickets through persona changes", asyn
   current = maja
   expect((await operations.listWorkItems({})).items).toHaveLength(2)
 })
+
+it("replays the creation receipt without opening another ticket", async () => {
+  const { operations } = createDemoFallbackClients({
+    getCurrentPersona: () => maja,
+  })
+  const req = { tenantId, title: "No paper", idempotencyKey: "paper" }
+  const saved = await operations.createWorkItem(req)
+  expect(
+    await operations.createWorkItem({
+      ...req,
+      kind: WorkItemKind.TROUBLE_TICKET,
+    }),
+  ).toEqual(saved)
+  expect(saved.workItem).toMatchObject({
+    kind: WorkItemKind.TROUBLE_TICKET,
+    priority: 2,
+    visibility: VisibilityTier.PUBLIC_REQUESTER,
+    requesterPseudonymId: maja.actorId,
+    version: 1n,
+  })
+  await expect(
+    operations.createWorkItem({ ...req, title: "Jammed" }),
+  ).rejects.toMatchObject({ code: Code.AlreadyExists })
+  expect(
+    (await operations.listWorkItems({ searchQuery: "paper" })).items.map(
+      (w) => w.id,
+    ),
+  ).toEqual([saved.workItem!.id])
+})
+
+it("checks the current persona before returning a saved ticket", async () => {
+  let current: ActivePersona = { ...maja, role: "msp_lead" }
+  const { operations } = createDemoFallbackClients({
+    getCurrentPersona: () => current,
+  })
+  const req = {
+    ...ticket,
+    requesterPseudonymId: DEMO_IDS.actorErik,
+    idempotencyKey: "open-for-erik",
+  }
+  const created = await operations.createWorkItem(req)
+  expect(created.workItem?.requesterPseudonymId).toBe(DEMO_IDS.actorErik)
+  current = maja
+  await expect(operations.createWorkItem(req)).rejects.toMatchObject({
+    code: Code.NotFound,
+  })
+  for (const patch of [
+    { kind: WorkItemKind.CHANGE },
+    { kind: WorkItemKind.PROBLEM },
+    { assignedTeamId: "ops" },
+    { assigneePseudonymId: maja.actorId },
+  ])
+    await expect(
+      operations.createWorkItem({ ...ticket, ...patch }),
+    ).rejects.toMatchObject({ code: Code.PermissionDenied })
+  current = { ...maja, role: "client_admin" }
+  await expect(
+    operations.createWorkItem({
+      ...ticket,
+      visibility: VisibilityTier.MSP_INTERNAL,
+    }),
+  ).rejects.toMatchObject({ code: Code.PermissionDenied })
+  for (const patch of [{ kind: 99 }, { priority: 6 }, { severity: 99 }])
+    await expect(
+      operations.createWorkItem({ ...ticket, ...patch }),
+    ).rejects.toMatchObject({ code: Code.InvalidArgument })
+})
