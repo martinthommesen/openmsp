@@ -97,7 +97,7 @@ const paging = {
 const page = (pageToken: string) => ({
   pageSize: 25,
   pageToken,
-  includeTotalCount: true,
+  includeTotalCount: !pageToken,
 })
 
 function PageControls({
@@ -117,12 +117,10 @@ function PageControls({
   count: number
   total?: bigint
 }) {
+  const showTotal =
+    query.hasNextPage && total !== undefined && total > BigInt(count)
   const noun =
-    count === 1 && Number(total ?? 1) <= 1
-      ? label === "nodes"
-        ? "node"
-        : "alias"
-      : label
+    count === 1 && !showTotal ? (label === "nodes" ? "node" : "alias") : label
   return (
     <>
       {query.isError && !query.isFetchNextPageError && (
@@ -141,7 +139,7 @@ function PageControls({
             : query.isPending
               ? `Loading ${label}…`
               : count
-                ? `${count}${Number(total) > count ? ` of ${total}` : ""} ${noun}`
+                ? `${count}${showTotal ? ` of ${total}` : ""} ${noun}`
                 : query.isError
                   ? ""
                   : empty}
@@ -388,7 +386,7 @@ function TopologyEditor({
                     : "No inventory yet. Connect a source or attest a resource to populate this tenant."
                 }
                 count={nodes.length}
-                total={inventory.data?.pages.at(-1)?.page?.totalCount}
+                total={inventory.data?.pages[0]?.page?.totalCount}
               />
             </section>
           )}
@@ -482,7 +480,7 @@ function TopologyEditor({
               label="aliases"
               empty="No aliases yet. An alias connects an external telemetry URI to a canonical SID."
               count={aliases.length}
-              total={mappings.data?.pages.at(-1)?.page?.totalCount}
+              total={mappings.data?.pages[0]?.page?.totalCount}
             />
           </section>
         )}

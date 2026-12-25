@@ -306,6 +306,9 @@ func (x *UpsertEntityAliasesResponse) GetUpsertedCount() int32 {
 	return 0
 }
 
+// Ascending alias_uri in UTF-8 byte order. Keep tenant_id and canonical_sid_uri
+// unchanged when following next_page_token. The default page holds 100
+// entries, up to 500 on request. Set include_total_count for a full count.
 type ListEntityAliasesRequest struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	TenantId        string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
@@ -1374,6 +1377,9 @@ func (x *GetNodeResponse) GetConsistency() *ConsistencyMetadata {
 	return nil
 }
 
+// Ascending sid_uri in UTF-8 byte order. Keep tenant_id and sid_layer and subtype
+// unchanged when following next_page_token. The default page holds 100
+// entries, up to 500 on request. Set include_total_count for a full count.
 type ListNodesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`

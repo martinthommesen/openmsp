@@ -10,7 +10,6 @@ import (
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *connect.Request[v1.UpsertEntityAliasesRequest]) (*connect.Response[v1.UpsertEntityAliasesResponse], error) {
@@ -42,32 +41,6 @@ func (s *ControlPlaneServer) UpsertEntityAliases(ctx context.Context, req *conne
 		}
 		return &v1.UpsertEntityAliasesResponse{UpsertedCount: int32(len(edits))}, nil
 	})
-}
-
-func (s *ControlPlaneServer) ListEntityAliases(ctx context.Context, req *connect.Request[v1.ListEntityAliasesRequest]) (*connect.Response[v1.ListEntityAliasesResponse], error) {
-	scope, err := s.State.tenantScope(ctx, req.Header(), req.Msg.TenantId, PermReadOperational, false)
-	if err != nil {
-		return nil, err
-	}
-	canonical := strings.TrimSpace(req.Msg.CanonicalSidUri)
-	var records []graph.Alias
-	if s.State.PGStore != nil {
-		records, err = s.State.PGStore.ListAliases(ctx, scope.session, scope.tenant, canonical)
-		if err != nil {
-			return nil, mapStoreErrorToConnect(err)
-		}
-	} else {
-		records = s.State.Graph.ListAliases(scope.tenant, canonical)
-	}
-	page, info, err := paginateSlice(records, req.Msg.Page)
-	if err != nil {
-		return nil, err
-	}
-	res := &v1.ListEntityAliasesResponse{Page: info}
-	for _, a := range page {
-		res.Aliases = append(res.Aliases, &v1.EntityAlias{AliasUri: a.URI, CanonicalSidUri: a.CanonicalURI, SourceConnector: a.Source, Revision: a.Revision, UpdatedAt: timestamppb.New(a.UpdatedAt)})
-	}
-	return connect.NewResponse(res), nil
 }
 
 func (s *ControlPlaneServer) DeleteEntityAlias(ctx context.Context, req *connect.Request[v1.DeleteEntityAliasRequest]) (*connect.Response[v1.DeleteEntityAliasResponse], error) {

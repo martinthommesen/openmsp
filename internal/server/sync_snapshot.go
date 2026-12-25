@@ -146,7 +146,7 @@ func (s *ControlPlaneServer) BootstrapSyncSnapshot(ctx context.Context, req *con
 	// Work items and alarms are inputs to the health calculation even
 	// when the client did not subscribe to the underlying evidence.
 	if wantHealth && len(tenantList) > 0 {
-		nodes, err := s.State.inventoryNodes(ctx, sess, graph.NodeFilter{Layer: "customer_facing_service"})
+		nodes, _, err := s.State.inventoryNodes(ctx, sess, graph.NodeFilter{Layer: "customer_facing_service"})
 		if err != nil {
 			return nil, err
 		}

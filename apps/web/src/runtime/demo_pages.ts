@@ -97,15 +97,24 @@ export function demoWorkItemPage(
 }
 
 export function decodeCursor(token: string) {
+  return decodeCursorText(token).split("|")
+}
+
+function decodeCursorText(token: string) {
   try {
-    const decoded = atob(token.replaceAll("-", "+").replaceAll("_", "/"))
-    if (encodeCursor(decoded) === token) return decoded.split("|")
+    const binary = atob(token.replaceAll("-", "+").replaceAll("_", "/"))
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0))
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    if (encodeCursor(decoded) === token) return decoded
   } catch {}
   throw new ConnectError("Invalid page token", Code.InvalidArgument)
 }
 
 function encodeCursor(value: string) {
-  return btoa(value)
+  let binary = ""
+  for (const byte of new TextEncoder().encode(value))
+    binary += String.fromCharCode(byte)
+  return btoa(binary)
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "")
@@ -132,6 +141,54 @@ export function demoCursorPage<T>(
       nextPageToken: next ? encodeCursor(next) : "",
     },
   }
+}
+
+// UTF-8 byte order follows Unicode code points. Locale collation and
+// JavaScript's UTF-16 string comparison can both give a different order.
+function compareURI(a: string, b: string) {
+  for (let i = 0; i < Math.min(a.length, b.length);) {
+    const point = a.codePointAt(i)!
+    const diff = point - b.codePointAt(i)!
+    if (diff) return diff
+    i += point > 0xffff ? 2 : 1
+  }
+  return a.length - b.length
+}
+
+export function demoInventoryPage<T>(
+  matches: T[],
+  page: PageRequest | undefined,
+  key: {
+    list: "aliases" | "nodes"
+    tenant: string
+    layer: string
+    filter: string
+  },
+  uri: (row: T) => string,
+) {
+  let rows = matches
+  if (page?.pageToken) {
+    try {
+      const cursor = JSON.parse(decodeCursorText(page.pageToken))
+      if (
+        Object.entries(key).some(([k, v]) => cursor[k] !== v) ||
+        typeof cursor.after !== "string" ||
+        !cursor.after ||
+        /[|\0]/.test(cursor.after)
+      )
+        throw new Error()
+      rows = rows.filter((row) => compareURI(uri(row), cursor.after) > 0)
+    } catch {
+      throw new ConnectError(
+        "Invalid inventory token for this tenant or filter",
+        Code.InvalidArgument,
+      )
+    }
+  }
+  rows.sort((a, b) => compareURI(uri(a), uri(b)))
+  return demoCursorPage(rows, matches.length, page, (row) =>
+    JSON.stringify({ ...key, after: uri(row) }),
+  )
 }
 
 // Use the last trigger time and ID even if the row no longer matches the

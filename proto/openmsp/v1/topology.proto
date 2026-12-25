@@ -57,6 +57,9 @@ message UpsertEntityAliasesResponse {
   int32 upserted_count = 1;
 }
 
+// Ascending alias_uri in UTF-8 byte order. Keep tenant_id and canonical_sid_uri
+// unchanged when following next_page_token. The default page holds 100
+// entries, up to 500 on request. Set include_total_count for a full count.
 message ListEntityAliasesRequest {
   string tenant_id = 1;
   string canonical_sid_uri = 2;
@@ -173,6 +176,9 @@ message GetNodeResponse {
   ConsistencyMetadata consistency = 2;
 }
 
+// Ascending sid_uri in UTF-8 byte order. Keep tenant_id and sid_layer and subtype
+// unchanged when following next_page_token. The default page holds 100
+// entries, up to 500 on request. Set include_total_count for a full count.
 message ListNodesRequest {
   string tenant_id = 1;
   SidEntityLayer sid_layer = 2;

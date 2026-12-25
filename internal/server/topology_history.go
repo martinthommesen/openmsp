@@ -23,18 +23,15 @@ type historyCursor struct {
 }
 
 func historyWindow(tenant string, page *v1.PageRequest) (graph.HistoryWindow, error) {
-	w := graph.HistoryWindow{BeforeID: math.MaxInt64, Offset: int(page.GetOffset()), Limit: int(page.GetPageSize()), IncludeTotal: page.GetIncludeTotalCount()}
-	if w.Offset < 0 || w.Limit < 0 {
-		return w, connect.NewError(connect.CodeInvalidArgument, errors.New("page size and offset must be non-negative"))
+	offset, limit, err := cursorBounds(page)
+	if err != nil {
+		return graph.HistoryWindow{}, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	if w.Limit == 0 {
-		w.Limit = 100
-	}
-	w.Limit = min(w.Limit, 500) + 1
+	w := graph.HistoryWindow{BeforeID: math.MaxInt64, Offset: offset, Limit: limit, IncludeTotal: page.GetIncludeTotalCount()}
 	if token := page.GetPageToken(); token != "" {
 		data, err := base64.RawURLEncoding.DecodeString(token)
 		var c historyCursor
-		if err != nil || json.Unmarshal(data, &c) != nil || c.Tenant != tenant || c.Subject == "" || c.Before <= 0 || w.Offset != 0 {
+		if err != nil || json.Unmarshal(data, &c) != nil || c.Tenant != tenant || c.Subject == "" || c.Before <= 0 {
 			return w, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid assertion page token or offset"))
 		}
 		w.BeforeID, w.SubjectURI = c.Before, c.Subject

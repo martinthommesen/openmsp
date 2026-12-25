@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -114,19 +113,6 @@ func (e *Engine) storeAlias(tenantID string, a Alias) {
 		e.aliases[tenantID] = make(map[string]Alias)
 	}
 	e.aliases[tenantID][a.URI] = a
-}
-
-func (e *Engine) ListAliases(tenantID, canonical string) []Alias {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	var out []Alias
-	for _, a := range e.aliases[tenantID] {
-		if canonical == "" || a.CanonicalURI == canonical {
-			out = append(out, a)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].URI < out[j].URI })
-	return out
 }
 
 func (e *Engine) DeleteAlias(tenantID, uri, revision string) error {

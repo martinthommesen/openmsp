@@ -251,48 +251,6 @@ func (e *Engine) GetNode(tenantID, uri string) (NodeSnapshot, bool) {
 	return cloneNodeSnapshot(n), true
 }
 
-// NodeFilter matches operational inventory within an authorized set of tenants.
-// A URI may be an alias and resolves independently in each tenant.
-type NodeFilter struct {
-	URI     string
-	Layer   string
-	Subtype string
-}
-
-func (e *Engine) Inventory(tenantIDs []string, filter NodeFilter) []NodeSnapshot {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	scope := make(map[string]bool, len(tenantIDs))
-	for _, tid := range tenantIDs {
-		scope[tid] = true
-	}
-	var out []NodeSnapshot
-	appendNode := func(n *NodeSnapshot) {
-		if n == nil || !n.Active || (filter.Layer != "" && n.SidLayer != filter.Layer) || (filter.Subtype != "" && n.Subtype != filter.Subtype) {
-			return
-		}
-		out = append(out, cloneNodeSnapshot(n))
-	}
-	if filter.URI != "" {
-		for tid := range scope {
-			appendNode(e.nodes[nodeKey(tid, e.resolveURI(tid, filter.URI))])
-		}
-	} else {
-		for _, n := range e.nodes {
-			if scope[n.TenantID] {
-				appendNode(n)
-			}
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].TenantID != out[j].TenantID {
-			return out[i].TenantID < out[j].TenantID
-		}
-		return out[i].SidURI < out[j].SidURI
-	})
-	return out
-}
-
 // ComputeBlastRadius executes the exact semantics of Neo4j `TEMPLATE B` (*0..6
 // zero-hop safe, stale-inclusive, deterministic max-SLA ranking, and anonymized
 // cross-tenant rollup for unauthorized/JIT-restricted clients).

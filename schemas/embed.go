@@ -170,6 +170,9 @@ var PostgresIntegrationHistory string
 //go:embed postgres/056_graph_observation_ms.sql
 var PostgresGraphObservationMS string
 
+//go:embed postgres/057_inventory_order.sql
+var PostgresInventoryOrder string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -246,5 +249,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "054_approval_deadlines.sql", SQL: PostgresApprovalDeadlines},
 		{Version: "055_integration_history.sql", SQL: PostgresIntegrationHistory},
 		{Version: "056_graph_observation_ms.sql", SQL: PostgresGraphObservationMS},
+		{Version: "057_inventory_order.sql", SQL: PostgresInventoryOrder},
 	}
 }

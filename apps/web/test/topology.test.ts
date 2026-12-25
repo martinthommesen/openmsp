@@ -23,7 +23,7 @@ it("uses the requested demo inventory, page, layer and alias for every graph loo
   const first = await api.listNodes({
     tenantId: bank,
     sidLayer: SidEntityLayer.RESOURCE,
-    page: { pageSize: 1 },
+    page: { pageSize: 1, includeTotalCount: true },
   })
   expect(first.page?.totalCount).toBe(2n)
   const second = await api.listNodes({
@@ -69,6 +69,104 @@ it("uses the requested demo inventory, page, layer and alias for every graph loo
   await expect(
     api.listNodes({ tenantId: DEMO_IDS.tenantNordicDefense }),
   ).rejects.toMatchObject({ code: Code.PermissionDenied })
+})
+
+it("continues after the last UTF-8 alias even when earlier mappings change", async () => {
+  const api = demo()
+  const tenantId = oslo
+  const add = (idempotencyKey: string, names: string[]) =>
+    api.upsertEntityAliases({
+      tenantId,
+      idempotencyKey,
+      aliases: names.map((name) => ({
+        aliasUri: "monitor://" + name,
+        canonicalSidUri,
+      })),
+    })
+  await add("unicode", ["🚚", "ß", "ø", "\uE000", "a"])
+  const read = { tenantId, canonicalSidUri }
+  const first = await api.listEntityAliases({ ...read, page: { pageSize: 2 } })
+  expect(first.aliases.map((a) => a.aliasUri)).toEqual([
+    "monitor://a",
+    "monitor://ß",
+  ])
+  expect(first.page?.totalCount).toBe(0n)
+  const last = first.aliases.at(-1)!
+  const page = {
+    pageSize: 2,
+    pageToken: first.page!.nextPageToken,
+    includeTotalCount: true,
+  }
+  await api.deleteEntityAlias({
+    tenantId,
+    aliasUri: last.aliasUri,
+    expectedRevision: last.revision,
+    idempotencyKey: "remove",
+  })
+  const again = () => api.listEntityAliases({ ...read, page })
+  const second = await again()
+  expect(second.aliases.map((a) => a.aliasUri)).toEqual([
+    "monitor://ø",
+    "monitor://\uE000",
+  ])
+  expect(second.page?.totalCount).toBe(4n)
+  await add("earlier", ["Z", "B"])
+  const updated = await again()
+  expect(updated.aliases).toEqual(second.aliases)
+  expect(updated.page?.totalCount).toBe(6n)
+  const end = await api.listEntityAliases({
+    ...read,
+    page: { pageToken: updated.page!.nextPageToken },
+  })
+  expect(end.aliases.map((a) => a.aliasUri)).toEqual(["monitor://🚚"])
+  expect(end.page?.nextPageToken).toBe("")
+  for (const request of [
+    () => api.listEntityAliases({ tenantId, page }),
+    () => api.listEntityAliases({ ...read, tenantId: bank, page }),
+    () => api.listNodes({ tenantId, page }),
+    () => api.listEntityAliases({ ...read, page: { ...page, offset: 1 } }),
+  ])
+    await expect(request()).rejects.toMatchObject({
+      code: Code.InvalidArgument,
+    })
+})
+
+it("bounds the default demo inventory and keeps the node token scoped to its filters", async () => {
+  const api = demo()
+  const tenantId = oslo
+  const subtype = "Probe"
+  const sidLayer = SidEntityLayer.RESOURCE
+  const ids = Array.from(
+    { length: 103 },
+    (_, i) => "sid:resource:probe-" + String(i).padStart(3, "0"),
+  )
+  await api.ingestAssertions({
+    tenantId,
+    idempotencyKey: "many",
+    assertions: ids.map((subjectUri) => ({
+      assertionKind: AssertionKind.NODE_UPSERT,
+      subjectUri,
+      subjectLayer: sidLayer,
+      subjectSubtype: subtype,
+      freshnessPolicy: FreshnessPolicy.HUMAN_ATTESTED,
+      attributesJson: JSON.stringify({ display_name: subjectUri }),
+    })),
+  })
+  const list = { tenantId, subtype, sidLayer }
+  const first = await api.listNodes(list)
+  expect(first.nodes.map((n) => n.sidUri)).toEqual(ids.slice(0, 100))
+  const page = { pageToken: first.page!.nextPageToken }
+  expect(
+    (await api.listNodes({ ...list, page })).nodes.map((n) => n.sidUri),
+  ).toEqual(ids.slice(100))
+  for (const request of [
+    { tenantId, subtype },
+    { tenantId, sidLayer },
+  ]) {
+    await expect(api.listNodes({ ...request, page })).rejects.toMatchObject({
+      code: Code.InvalidArgument,
+    })
+  }
 })
 
 it("keeps alias mutations tenant-local, atomic, idempotent and conditional on the displayed revision", async () => {

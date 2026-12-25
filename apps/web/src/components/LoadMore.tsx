@@ -23,7 +23,7 @@ export function LoadMore({
   count: number
   noun: string
   active: boolean
-  focus: (firstNewIndex: number) => void
+  focus: (rowIndex: number) => void
 }) {
   const pending = useRef<{ index: number; button: HTMLButtonElement } | null>(
     null,
@@ -36,7 +36,9 @@ export function LoadMore({
     const current = document.activeElement
     if (current !== request.button && current !== document.body) return
     if (count > request.index) focus(request.index)
-    else request.button.focus()
+    else if (request.button.isConnected) request.button.focus()
+    // The final page may be empty after a concurrent removal.
+    else if (count) focus(count - 1)
   }, [active, count, query.isFetching, focus])
   if (!query.hasNextPage) return null
   return (

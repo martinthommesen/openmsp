@@ -96,20 +96,6 @@ func (s *Store) SaveAliases(ctx context.Context, sess SessionContext, tenant str
 	})
 }
 
-func (s *Store) ListAliases(ctx context.Context, sess SessionContext, tenant, canonical string) ([]graph.Alias, error) {
-	var out []graph.Alias
-	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+aliasColumns+` FROM public.graph_entity_aliases
-    WHERE tenant_id=$1 AND ($2='' OR canonical_sid_uri=$2) ORDER BY alias_uri`, tenant, canonical)
-		if err != nil {
-			return err
-		}
-		out, err = pgx.CollectRows(rows, readAlias)
-		return err
-	})
-	return out, err
-}
-
 func (s *Store) DeleteAlias(ctx context.Context, sess SessionContext, tenant, uri, revision string) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		if err := lockAliasesTx(ctx, tx, tenant); err != nil {

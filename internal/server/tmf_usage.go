@@ -232,7 +232,7 @@ func (s *ControlPlaneServer) readTMFUsage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// Every issued statement has the same status, the only filterable attribute.
-	if len(filterTMFAttributes(r, []map[string]any{{"status": usageStatus}})) == 0 {
+	if !tmfAttributeFilters(r).matches(map[string]any{"status": usageStatus}) {
 		if csvExport {
 			writeUsageStatementsCSV(w, nil)
 		} else {

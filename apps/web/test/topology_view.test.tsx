@@ -41,12 +41,14 @@ it("selects the matched alias target across tenant-qualified nodes and keeps the
   const demo = createDemoFallbackClients({
     getCurrentPersona: () => PERSONA_PRESETS[0]!,
   })
+  const counts: boolean[] = []
   let pages = 0
   let impactRequests = 0
   const { topology } = makeClientsFromTransport(
     createRouterTransport(({ service: register }) =>
       register(TopologyService, {
         listNodes({ page }) {
+          counts.push(!!page?.includeTotalCount)
           if (page?.pageToken && ++pages === 1)
             throw new ConnectError("Try again", Code.Unavailable)
           return {
@@ -57,8 +59,14 @@ it("selects the matched alias target across tenant-qualified nodes and keeps the
             },
           }
         },
-        listEntityAliases: () => ({
-          aliases: [{ aliasUri, canonicalSidUri: sidUri }],
+        listEntityAliases: ({ page }) => ({
+          aliases: page?.pageToken
+            ? []
+            : [{ aliasUri, canonicalSidUri: sidUri }],
+          page: {
+            nextPageToken: page?.pageToken ? "" : "after-alias",
+            totalCount: page?.includeTotalCount ? 2n : 0n,
+          },
         }),
         getBlastRadius: () => {
           if (!impactRequests++)
@@ -130,4 +138,15 @@ it("selects the matched alias target across tenant-qualified nodes and keeps the
     expect(document.activeElement?.textContent).toContain(service.sidUri),
   )
   expect(pages).toBe(2)
+  expect(counts.slice(-3)).toEqual([true, false, false])
+
+  // The next alias can disappear between reads. Keep the cursor in the list
+  // when its final page is empty and its paging button is removed.
+  await waitForText(host, "1 of 2 aliases")
+  button("Load more aliases").focus()
+  await press("Load more aliases")
+  await waitFor(() =>
+    expect(document.activeElement).toBe(button("Inspect " + aliasUri)),
+  )
+  expect(host.textContent).not.toContain("1 of 2 aliases")
 })

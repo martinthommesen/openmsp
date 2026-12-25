@@ -44,39 +44,40 @@ func (s *State) checkSubscriptions(ctx context.Context, sess postgres.SessionCon
 	return nil
 }
 
-func (s *State) inventoryNodes(ctx context.Context, sess postgres.SessionContext, filter graph.NodeFilter) ([]graph.NodeSnapshot, error) {
+func (s *State) inventoryNodes(ctx context.Context, sess postgres.SessionContext, filter graph.NodeFilter) ([]graph.NodeSnapshot, int64, error) {
 	if len(sess.AuthorizedTenantIDs) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if s.PGStore == nil {
-		return s.Graph.Inventory(sess.AuthorizedTenantIDs, filter), nil
+		nodes, total := s.Graph.Inventory(sess.AuthorizedTenantIDs, filter)
+		return nodes, total, nil
 	}
-	nodes, err := s.PGStore.ListGraphNodes(ctx, sess, filter)
+	nodes, total, err := s.PGStore.ListGraphNodes(ctx, sess, filter)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("inventory snapshot unavailable"))
+		return nil, 0, connect.NewError(connect.CodeUnavailable, errors.New("inventory snapshot unavailable"))
 	}
-	return nodes, nil
+	return nodes, total, nil
+}
+
+func inventoryLayerFields(layer string) map[string]any {
+	if layer == "customer_facing_service" {
+		return map[string]any{"state": "active", "@type": "CustomerFacingService", "@baseType": "Service"}
+	}
+	return map[string]any{"operationalState": "enable", "@type": "LogicalResource", "@baseType": "Resource"}
 }
 
 // TMF638 and TMF639 address nodes by URI. A URI is unique within a tenant
 // only, so generated links carry the tenant even for a single-tenant user.
 func inventoryEntity(base string, node graph.NodeSnapshot) map[string]any {
-	entity := map[string]any{
-		"id":           node.SidURI,
-		"href":         base + "/" + url.PathEscape(node.SidURI) + "?tenantId=" + url.QueryEscape(node.TenantID),
-		"name":         node.DisplayName,
-		"relatedParty": relatedTenantParty(node.TenantID),
-	}
+	entity := inventoryLayerFields(node.SidLayer)
+	entity["id"] = node.SidURI
+	entity["href"] = base + "/" + url.PathEscape(node.SidURI) + "?tenantId=" + url.QueryEscape(node.TenantID)
+	entity["name"] = node.DisplayName
+	entity["relatedParty"] = relatedTenantParty(node.TenantID)
 	if node.SidLayer == "customer_facing_service" {
 		entity["serviceType"] = node.Subtype
-		entity["state"] = "active"
-		entity["@type"] = "CustomerFacingService"
-		entity["@baseType"] = "Service"
 	} else {
 		entity["category"] = node.Subtype
-		entity["operationalState"] = "enable"
-		entity["@type"] = "LogicalResource"
-		entity["@baseType"] = "Resource"
 	}
 	return entity
 }
@@ -122,8 +123,22 @@ func (s *ControlPlaneServer) mountInventory(mux *http.ServeMux, base, layer stri
 				writeTMFError(w, http.StatusNotFound, "404", "inventory item not found")
 				return
 			}
+			// Two matches are enough to distinguish an ambiguous URI.
+			filter.Page.Limit = 2
+		} else {
+			filter.Page.Offset, filter.Page.Limit = parseTMFPagination(r)
+			filter.Page.IncludeTotal = true
+			// Only the display name varies within a single inventory layer.
+			// Check the other supported filters against its fixed fields.
+			attrs := tmfAttributeFilters(r)
+			filter.Name = attrs["name"]
+			delete(attrs, "name")
+			if !attrs.matches(inventoryLayerFields(layer)) {
+				writeTMFPage(w, r, nil, 0)
+				return
+			}
 		}
-		nodes, err := s.State.inventoryNodes(ctx, sess, filter)
+		nodes, total, err := s.State.inventoryNodes(ctx, sess, filter)
 		if err != nil {
 			writeTMFConnectError(w, err)
 			return
@@ -143,7 +158,7 @@ func (s *ControlPlaneServer) mountInventory(mux *http.ServeMux, base, layer stri
 		for _, n := range nodes {
 			list = append(list, inventoryEntity(base, n))
 		}
-		writeTMFList(w, r, list)
+		writeTMFPage(w, r, list, total)
 	}
 	mux.HandleFunc(base, read)
 	mux.HandleFunc(base+"/", read)

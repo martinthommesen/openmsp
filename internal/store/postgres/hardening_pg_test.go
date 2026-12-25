@@ -878,7 +878,7 @@ func TestPGPortalProjectsSubscriptionsWithinScope(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if nodes, err := st.ListGraphNodes(ctx, requester, graph.NodeFilter{}); err != nil || len(nodes) != 0 {
+	if nodes, _, err := st.ListGraphNodes(ctx, requester, graph.NodeFilter{}); err != nil || len(nodes) != 0 {
 		t.Fatalf("operational nodes: %v, %v", nodes, err)
 	}
 	if services, err := st.PortalServices(ctx, requester, tid); err != nil || len(services) != 1 || services[0].DisplayName != "E-mail" {

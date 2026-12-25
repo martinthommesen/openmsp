@@ -527,6 +527,14 @@ WHERE NOT g.is_edge AND g.sid_layer = 'change_event'
            ELSE true END;
 ```
 
+### Inventory pages
+
+Migration 057 adds indexes for the URI order used by `ListNodes` and `ListEntityAliases`. Schedule a pause in graph and alias writes while the indexes build. Deploy the control plane and web app together. Discard stored inventory page tokens and start each list again.
+
+Both RPCs return 100 entries by default and accept up to 500 per page. Pass `next_page_token` as `page_token` on the next request, keeping the tenant and filters unchanged. An offset can start a list but cannot accompany a token. Set `include_total_count` when you need a count of all matches. The count and page reflect the same read, even when the page is empty.
+
+Entries sort by SID URI or alias URI in ascending UTF-8 byte order. Each page starts after the previous page’s final URI, even if that entry was deleted. Refresh from the beginning to see new discoveries or mappings at earlier positions. TMF638 and TMF639 continue to use `offset` and `limit` with `X-Result-Count` and `X-Total-Count`. For URIs shared by multiple tenants, use the returned link with its `tenantId`.
+
 ## Connector refresh
 
 Migration 016 starts recurring discovery for enabled Argo CD and Kubernetes bindings in active tenants. Each binding has one workflow named `wf-disc-<tenant UUID>-<binding UUID>`. Registration and updates wake the workflow. Each pass loads the current settings, uses the recorded Temporal run ID for edge completion, and starts a new run after the interval. The default is 600 seconds between pass starts. Long passes consume the wait time. A missing or disabled binding ends the refresh. An unavailable connector or control plane leaves the refresh scheduled. Investigate repeated failures before the 900-second topology heartbeat expires.

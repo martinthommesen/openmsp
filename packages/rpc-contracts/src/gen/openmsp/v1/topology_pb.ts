@@ -100,6 +100,10 @@ export const UpsertEntityAliasesResponseSchema: GenMessage<UpsertEntityAliasesRe
   messageDesc(file_openmsp_v1_topology, 2);
 
 /**
+ * Ascending alias_uri in UTF-8 byte order. Keep tenant_id and canonical_sid_uri
+ * unchanged when following next_page_token. The default page holds 100
+ * entries, up to 500 on request. Set include_total_count for a full count.
+ *
  * @generated from message openmsp.v1.ListEntityAliasesRequest
  */
 export type ListEntityAliasesRequest = Message<"openmsp.v1.ListEntityAliasesRequest"> & {
@@ -625,6 +629,10 @@ export const GetNodeResponseSchema: GenMessage<GetNodeResponse> = /*@__PURE__*/
   messageDesc(file_openmsp_v1_topology, 16);
 
 /**
+ * Ascending sid_uri in UTF-8 byte order. Keep tenant_id and sid_layer and subtype
+ * unchanged when following next_page_token. The default page holds 100
+ * entries, up to 500 on request. Set include_total_count for a full count.
+ *
  * @generated from message openmsp.v1.ListNodesRequest
  */
 export type ListNodesRequest = Message<"openmsp.v1.ListNodesRequest"> & {

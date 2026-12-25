@@ -293,38 +293,6 @@ func (s *ControlPlaneServer) GetNode(ctx context.Context, req *connect.Request[v
 	}), nil
 }
 
-func (s *ControlPlaneServer) ListNodes(ctx context.Context, req *connect.Request[v1.ListNodesRequest]) (*connect.Response[v1.ListNodesResponse], error) {
-	scope, err := s.State.topologyRead(ctx, req.Header(), req.Msg.TenantId, req.Msg.Consistency)
-	if err != nil {
-		return nil, err
-	}
-	layer := sidLayerToString(req.Msg.SidLayer)
-	if req.Msg.SidLayer != 0 && layer == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unsupported SID layer"))
-	}
-	now := time.Now().UTC()
-	provider, _ := s.State.ProviderIDs()
-	sess := sessionFromAuthMap(scope.caller, map[string]bool{scope.tenant: true}, provider, "")
-	snaps, err := s.State.inventoryNodes(ctx, sess, graph.NodeFilter{Layer: layer, Subtype: strings.TrimSpace(req.Msg.Subtype)})
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]*v1.SidGraphNode, 0, len(snaps))
-	for _, n := range snaps {
-		out = append(out, nodeSnapToProto(n, now))
-	}
-	paged, pageResp, pErr := paginateSlice(out, req.Msg.Page)
-	if pErr != nil {
-		return nil, pErr
-	}
-	return connect.NewResponse(&v1.ListNodesResponse{
-		Nodes:       paged,
-		Page:        pageResp,
-		Consistency: s.State.currentConsistency(),
-	}), nil
-}
-
 func impactedServicesToProto(services []graph.ImpactedService) []*v1.ImpactedCustomerService {
 	var protoImpacted []*v1.ImpactedCustomerService
 	for _, svc := range services {

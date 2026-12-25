@@ -27,7 +27,7 @@ func TestPostgresInventoryLinksRetainTenantAndLiteralURI(t *testing.T) {
 
 func exerciseInventory(t *testing.T, st *State, handler http.Handler, token, first, second string) {
 	t.Helper()
-	read := func(path string, code int, dst any) {
+	read := func(path string, code int, dst any) http.Header {
 		t.Helper()
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -41,6 +41,7 @@ func exerciseInventory(t *testing.T, st *State, handler http.Handler, token, fir
 				t.Fatal(err)
 			}
 		}
+		return w.Header()
 	}
 	for layer, base := range map[string]string{
 		"resource":                "/tmf-api/resourceInventory/v5/resource",
@@ -95,6 +96,28 @@ func exerciseInventory(t *testing.T, st *State, handler http.Handler, token, fir
 		if matched != 2 {
 			t.Fatalf("expected both services, got %v", rows)
 		}
+		var selected []record
+		query := base + "?name=office+b&limit=1"
+		if layer == "customer_facing_service" {
+			query += "&state=Active"
+		}
+		headers := read(query, http.StatusOK, &selected)
+		if len(selected) != 1 || selected[0].Name != "Office B" || headers.Get("X-Total-Count") != "1" || headers.Get("X-Result-Count") != "1" {
+			t.Errorf("wrong filtered page: %v %v", selected, headers)
+		}
+		headers = read(query+"&offset=1", http.StatusPartialContent, &selected)
+		if len(selected) != 0 || headers.Get("X-Total-Count") != "1" || headers.Get("X-Result-Count") != "0" {
+			t.Errorf("offset lost original count: %v %v", selected, headers)
+		}
+		read(base+"?state=inactive", http.StatusOK, &selected)
+		if len(selected) != 0 {
+			t.Errorf("inactive records: %v", selected)
+		}
+		read(base+"?status=%3Cnil%3E", http.StatusOK, &selected)
+		if len(selected) != 0 {
+			t.Error("missing status matched the literal <nil>")
+		}
+
 		path := base + "/" + url.PathEscape(sid)
 		read(path, http.StatusConflict, nil)
 		read(path+"?tenantId="+id.NewV7(), http.StatusNotFound, nil)

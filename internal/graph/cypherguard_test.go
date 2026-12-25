@@ -138,10 +138,11 @@ func TestConcurrentNodeReadWriteNoMapRace(t *testing.T) {
 					_, _ = json.Marshal(snap.ActiveSources)
 					_, _ = json.Marshal(snap.MergedProperties)
 				}
-				for _, snap := range eng.Inventory([]string{"tenant-a"}, NodeFilter{}) {
+				nodes, _ := eng.Inventory([]string{"tenant-a"}, NodeFilter{})
+				for _, snap := range nodes {
 					_, _ = json.Marshal(snap.ActiveSources)
 				}
-				nodes, _ := eng.BlastSubgraph(map[string]bool{"tenant-a": true}, []NodeRef{{"tenant-a", "sid:resource:k8s:deploy/hot"}})
+				nodes, _ = eng.BlastSubgraph(map[string]bool{"tenant-a": true}, []NodeRef{{"tenant-a", "sid:resource:k8s:deploy/hot"}})
 				for _, snap := range nodes {
 					_, _ = json.Marshal(snap.ActiveSources)
 				}
@@ -165,7 +166,7 @@ func TestBlastRadiusRequiresActiveEndpointAssertions(t *testing.T) {
 		}
 	}
 	apply(Assertion{Kind: "edge_upsert", SubjectURI: "service", SubjectLayer: "customer_facing_service", Predicate: "REALIZED_BY", ObjectLayer: "resource", ObjectURI: "app"})
-	if got := e.Inventory([]string{"shop"}, NodeFilter{}); len(got) != 0 {
+	if got, _ := e.Inventory([]string{"shop"}, NodeFilter{}); len(got) != 0 {
 		t.Errorf("invented inventory for pending endpoints: %+v", got)
 	}
 	impact := func() BlastRadiusReport { return e.ComputeBlastRadius("shop", []string{"app"}, scope, now) }

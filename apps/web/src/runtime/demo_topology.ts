@@ -14,7 +14,7 @@ import {
 } from "@openmsp/rpc-contracts"
 
 import type { DemoCommand } from "./demo_commands"
-import { demoPage } from "./demo_pages"
+import { demoInventoryPage } from "./demo_pages"
 import type { WorkItemRow } from "./openmsp_data"
 import { isWorkspaceEligibleRole, type OidcPersonaRole } from "./persona"
 import { isTargetUri } from "./topology"
@@ -248,14 +248,22 @@ export function demoTopology(
       const g = scope(req.tenantId)
       if (req.sidLayer && !Layer[req.sidLayer]) invalid("Unsupported SID layer")
       const subtype = req.subtype.trim()
-      const records = [...g.nodes.values()]
-        .filter(
-          (n) =>
-            (!req.sidLayer || n.sidLayer === req.sidLayer) &&
-            (!subtype || n.subtype === subtype),
-        )
-        .sort((a, b) => a.sidUri.localeCompare(b.sidUri))
-      const { rows, page } = demoPage(records, req.page)
+      const records = [...g.nodes.values()].filter(
+        (n) =>
+          (!req.sidLayer || n.sidLayer === req.sidLayer) &&
+          (!subtype || n.subtype === subtype),
+      )
+      const { rows, page } = demoInventoryPage(
+        records,
+        req.page,
+        {
+          list: "nodes",
+          tenant: g.tenantId,
+          layer: req.sidLayer ? Layer[req.sidLayer]!.toLowerCase() : "",
+          filter: subtype,
+        },
+        (n) => n.sidUri,
+      )
       return { nodes: rows, page }
     },
     getServiceSubgraph(req) {
@@ -329,13 +337,16 @@ export function demoTopology(
     },
     listEntityAliases(req) {
       const g = scope(req.tenantId)
-      const records = [...g.aliases.values()]
-        .filter(
-          (a) =>
-            !req.canonicalSidUri || a.canonicalSidUri === req.canonicalSidUri,
-        )
-        .sort((a, b) => a.aliasUri.localeCompare(b.aliasUri))
-      const { rows, page } = demoPage(records, req.page)
+      const canonical = req.canonicalSidUri.trim()
+      const records = [...g.aliases.values()].filter(
+        (a) => !canonical || a.canonicalSidUri === canonical,
+      )
+      const { rows, page } = demoInventoryPage(
+        records,
+        req.page,
+        { list: "aliases", tenant: g.tenantId, layer: "", filter: canonical },
+        (a) => a.aliasUri,
+      )
       return { aliases: rows, page }
     },
     upsertEntityAliases(req) {

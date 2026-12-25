@@ -281,29 +281,36 @@ func projectTMFFields(r *http.Request, item map[string]any) map[string]any {
 	return m
 }
 
-func filterTMFAttributes(r *http.Request, items []map[string]any) []map[string]any {
+type tmfFilters map[string]string
+
+func tmfAttributeFilters(r *http.Request) tmfFilters {
 	q := r.URL.Query()
-	filterKeys := []string{"status", "state", "severity", "perceivedSeverity", "priority", "name", "externalId"}
-	var activeFilters [][2]string
-	for _, fk := range filterKeys {
-		if val := strings.TrimSpace(q.Get(fk)); val != "" {
-			activeFilters = append(activeFilters, [2]string{fk, val})
+	filters := make(tmfFilters)
+	for _, key := range []string{"status", "state", "severity", "perceivedSeverity", "priority", "name", "externalId"} {
+		if val := strings.TrimSpace(q.Get(key)); val != "" {
+			filters[key] = val
 		}
 	}
-	if len(activeFilters) == 0 {
+	return filters
+}
+
+func (filters tmfFilters) matches(item map[string]any) bool {
+	for key, want := range filters {
+		if val, ok := item[key]; !ok || val == nil || !strings.EqualFold(fmt.Sprint(val), want) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterTMFAttributes(r *http.Request, items []map[string]any) []map[string]any {
+	filters := tmfAttributeFilters(r)
+	if len(filters) == 0 {
 		return items
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, item := range items {
-		matched := true
-		for _, f := range activeFilters {
-			got := fmt.Sprint(item[f[0]])
-			if !strings.EqualFold(got, f[1]) {
-				matched = false
-				break
-			}
-		}
-		if matched {
+		if filters.matches(item) {
 			out = append(out, item)
 		}
 	}
