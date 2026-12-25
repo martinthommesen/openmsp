@@ -60,7 +60,7 @@ For an integer `size` that the provider allows from 1 to 64, this tenant accepts
 }
 ```
 
-Use `mergeBlueprintOverride(baseJson, patchJson)` in the SDK to preview the effective schema. Check saved rules and [existing orders](../operations/stateful-services.md#blueprint-publication-and-ticket-recovery) before changing a tenant’s offering.
+Use `mergeBlueprintOverride(baseJson, patchJson)` in the SDK to preview the effective schema. A preview keeps the provider’s root annotations. A field can supply a new title, description, comment, default or list of examples. An empty title, description, comment or list of examples and a null default leave the existing annotation in place. The 65,536-byte limit applies to the expanded UTF-8 JSON, including these annotations. Check saved rules and [existing orders](../operations/stateful-services.md#blueprint-publication-and-ticket-recovery) before changing a tenant’s offering.
 
 - Call `ApplyTenantBlueprintOverride` without either expectation to create a record. A duplicate create fails with `Aborted`.
 - For updates and `DeleteTenantBlueprintOverride`, send `expected_override_id` and `expected_override_version` from the same read. Each save increments the version. Recreating a removed override allocates a different ID.

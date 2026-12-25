@@ -103,3 +103,21 @@ func TestEffectiveSchemaLimits(t *testing.T) {
 		}
 	})
 }
+
+func TestEffectiveSchemaRetainsAnnotationsWithinByteLimit(t *testing.T) {
+	const patch = `{"required":["plan"],"properties":{"plan":{"title":"","description":"","examples":[],"default":null}}}`
+	help := strings.Repeat("A & B < C > D\u2028", 3000)
+	base := `{"$defs":{"Record":{"title":"Provider","properties":{"plan":{"title":"Plan","description":"` + help + `","$comment":"Public plan","default":"basic","examples":["basic"]}}}},"$ref":"#/$defs/Record","title":"Choose a plan"}`
+	preview, err := MergeLayer2SchemaJSON(base, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := ParseAndValidateSchemaSpec(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := spec.Properties["plan"]
+	if spec.Title != "Choose a plan" || plan.Title != "Plan" || plan.Comment != "Public plan" || plan.Description != help || plan.Default != "basic" || !reflect.DeepEqual(plan.Examples, []any{"basic"}) {
+		t.Fatal("lost annotation in tenant preview")
+	}
+}

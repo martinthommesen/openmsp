@@ -60,7 +60,13 @@ export interface NormalizedBlueprintPropertySpec extends JsonSchemaPropertySpec 
   readonly items?: NormalizedBlueprintPropertySpec
 }
 
+type Annotations = Pick<
+  JsonSchemaPropertySpec,
+  "$comment" | "title" | "description" | "default" | "examples"
+>
+
 export interface NormalizedBlueprintSchema {
+  readonly annotations?: Annotations & { readonly $schema?: string; readonly $id?: string }
   readonly required: ReadonlySet<string>
   readonly additionalProperties: boolean | undefined
   readonly properties: ReadonlyMap<string, NormalizedBlueprintPropertySpec>
@@ -756,6 +762,7 @@ export const conjoinNormalizedProperties = (
 
   const out: NormalizedBlueprintPropertySpec = {
     type: mergedType,
+    $comment: sibling.$comment ?? target.$comment,
     title: sibling.title ?? target.title,
     description: sibling.description ?? target.description,
     default: sibling.default !== undefined ? sibling.default : target.default,
@@ -798,6 +805,19 @@ const parseScalarType = (field: string, rawType: unknown): BlueprintScalarType |
   throw new BlueprintSchemaUnsupportedError(
     `Field "${field}" uses unsupported JSON Schema type "${String(rawType)}"`,
   )
+}
+
+// Empty annotations leave the referenced or published value in place.
+// Keep false, zero and the empty string when they are actual defaults.
+function annotationsOf(node: Record<string, unknown>): Annotations {
+  const { $comment, title, description, examples } = node
+  return {
+    ...(typeof $comment === "string" && $comment && { $comment }),
+    ...(typeof title === "string" && title && { title }),
+    ...(typeof description === "string" && description && { description }),
+    ...(node.default != null && { default: node.default }),
+    ...(Array.isArray(examples) && examples.length > 0 && { examples }),
+  }
 }
 
 const normalizeRawPropertyNode = (
@@ -895,10 +915,7 @@ const normalizeRawPropertyNode = (
 
   const spec: NormalizedBlueprintPropertySpec = {
     type: parseScalarType(name, node["type"]),
-    title: typeof node["title"] === "string" ? node["title"] : undefined,
-    description: typeof node["description"] === "string" ? node["description"] : undefined,
-    default: node["default"],
-    examples: Array.isArray(node["examples"]) ? node["examples"] : undefined,
+    ...annotationsOf(node),
     const: node["const"],
     enum: Array.isArray(node["enum"]) ? node["enum"] : undefined,
     anyOf: branches("anyOf"),
@@ -970,17 +987,21 @@ const resolveRootObjectSchema = (
       : [],
   )
   const ownAdditionalProperties =
-    typeof rawObj["additionalProperties"] === "boolean"
-      ? rawObj["additionalProperties"]
-      : undefined
+    typeof rawObj["additionalProperties"] === "boolean" ? rawObj["additionalProperties"] : undefined
 
+  const own = {
+    properties: ownProps,
+    required: ownRequired,
+    additionalProperties: ownAdditionalProperties,
+  }
+  const annotations = {
+    ...annotationsOf(rawObj),
+    ...(typeof rawObj.$schema === "string" && rawObj.$schema && { $schema: rawObj.$schema }),
+    ...(typeof rawObj.$id === "string" && rawObj.$id && { $id: rawObj.$id }),
+  }
   const refRaw = typeof rawObj["$ref"] === "string" ? rawObj["$ref"].trim() : ""
   if (refRaw === "") {
-    return {
-      required: ownRequired,
-      additionalProperties: ownAdditionalProperties,
-      properties: ownProps,
-    }
+    return { ...own, annotations }
   }
 
   if (visited.has(refRaw)) {
@@ -1008,11 +1029,10 @@ const resolveRootObjectSchema = (
     depth + 1,
   )
 
-  return mergeFields(resolvedTarget, {
-    properties: ownProps,
-    required: ownRequired,
-    additionalProperties: ownAdditionalProperties,
-  })
+  return {
+    ...mergeFields(resolvedTarget, own),
+    annotations: { ...resolvedTarget.annotations, ...annotations },
+  }
 }
 
 export function mergeFields(

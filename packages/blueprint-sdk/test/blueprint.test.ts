@@ -594,3 +594,43 @@ it("checks layout size in bytes before publication", () => {
   const raw = JSON.stringify({ sections: [{ title: "ë".repeat(33000), fields: ["cpu"] }] })
   expect(() => parseBlueprintLayout(raw, schema)).toThrow(/bytes/)
 })
+
+it("retains provider annotations through references and tenant edits", () => {
+  const plan = {
+    title: "Plan",
+    description: "A & B < C > D\u2028".repeat(3000),
+    $comment: "Public plan",
+    default: "basic",
+    examples: ["basic"],
+  }
+  const base = JSON.stringify({
+    $defs: {
+      Record: { title: "Provider", properties: { plan }, $comment: "Use the listed plans." },
+    },
+    $ref: "#/$defs/Record",
+    title: "Choose a plan",
+    $id: "urn:example:plans",
+  })
+  const patch = JSON.stringify({
+    required: ["plan"],
+    properties: { plan: { title: "", description: "", examples: [], default: null } },
+  })
+  expect(JSON.parse(mergeBlueprintOverride(base, patch))).toEqual({
+    title: "Choose a plan",
+    $comment: "Use the listed plans.",
+    $id: "urn:example:plans",
+    type: "object",
+    required: ["plan"],
+    properties: { plan },
+  })
+  const large = JSON.stringify({
+    description: "a".repeat(65319),
+    properties: { plan: { type: "integer" } },
+  })
+  expect(() =>
+    mergeBlueprintOverride(
+      large,
+      JSON.stringify({ properties: { plan: { title: "p".repeat(240) } } }),
+    ),
+  ).toThrow(/bytes/)
+})

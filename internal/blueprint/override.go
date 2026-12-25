@@ -1,10 +1,11 @@
 package blueprint
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/martinthommesen/openmsp/internal/audit"
 )
 
 // MergeLayer2Schema resolves each document in its own definition scope.
@@ -98,7 +99,8 @@ func MergeLayer2SchemaJSON(schemaJSON, overrideJSON string) (string, error) {
 		return schemaJSON, nil
 	}
 	merged.Type = "object"
-	raw, err := json.Marshal(merged)
+	// Count actual JSON bytes, without HTML escaping field descriptions.
+	raw, _, err := audit.CanonicalizeJCS(merged)
 	if err != nil {
 		return "", err
 	}

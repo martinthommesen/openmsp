@@ -89,6 +89,7 @@ export function applyOverride(
       throw new BlueprintSchemaUnsupportedError(`Tenant override requires unknown field "${key}"`)
   }
   const json = JSON.stringify({
+    ...base.annotations,
     type: "object",
     properties: merged.properties.size
       ? Object.fromEntries(
