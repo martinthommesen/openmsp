@@ -47,8 +47,16 @@ func (s *ControlPlaneServer) prepareWorkItem(ctx context.Context, sess postgres.
 	if r := workItemActor(msg.GetRequesterPseudonymId()); r != "" && caller.IsMSP() {
 		reqID = r
 	}
+	// Portal-only users choose from current subscriptions. Operators can also
+	// record observed impact on services outside the subscription list.
+	portalOnly := caller.Role == "client_requester" || caller.Role == "client_approver"
+	if portalOnly {
+		if err := s.State.checkSubscriptions(ctx, sess, msg.TenantId, msg.ImpactedCfsUris); err != nil {
+			return nil, rules, err
+		}
+	}
 	impacted := append([]string(nil), msg.ImpactedCfsUris...)
-	if len(impacted) == 0 && msg.PrimaryResourceUri != "" && caller.Role != "client_requester" {
+	if len(impacted) == 0 && msg.PrimaryResourceUri != "" && !portalOnly {
 		_, rootInfraID := s.State.ProviderIDs()
 		br, err := s.State.ComputeBlastRadiusContext(ctx, caller, rootInfraID, msg.TenantId, []string{msg.PrimaryResourceUri}, map[string]bool{msg.TenantId: true}, time.Now().UTC())
 		if err != nil {

@@ -1071,16 +1071,11 @@ func (s *ControlPlaneServer) ListPortalServices(ctx context.Context, req *connec
 	if err := s.State.CheckPermissionContext(ctx, caller, tid, PermReadPortal, false, minZed); err != nil {
 		return nil, err
 	}
-	var services []graph.PortalService
-	if s.State.PGStore != nil {
-		provider, _ := s.State.ProviderIDs()
-		sess := sessionFromAuthMap(caller, map[string]bool{tid: true}, provider, "")
-		services, err = s.State.PGStore.PortalServices(ctx, sess, tid)
-		if err != nil {
-			return nil, connect.NewError(connect.CodeInternal, err)
-		}
-	} else {
-		services = s.State.Graph.PortalServices(tid)
+	provider, _ := s.State.ProviderIDs()
+	sess := sessionFromAuthMap(caller, map[string]bool{tid: true}, provider, "")
+	services, err := s.State.portalServices(ctx, sess, tid)
+	if err != nil {
+		return nil, err
 	}
 	response := &v1.ListPortalServicesResponse{Consistency: s.State.currentConsistency()}
 	for _, svc := range services {

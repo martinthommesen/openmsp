@@ -1892,10 +1892,9 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     await waitForText(host, "Nordic Fleet Dispatch API")
     await waitForText(host, "OL-INC-500")
 
-    // W15: client_requester queried CFS, CLOSED incident shows Operational (NOT Degraded!), and vanished ticket removed!
+    // A closed ticket is not evidence of a current incident or service health.
     expect(cfsQueriedByRequester).toBe(true)
-    expect(host.textContent).toContain("Operational")
-    expect(host.textContent).not.toContain("Degraded")
+    expect(host.textContent).not.toContain("Open incident")
     // Bootstrap already supplied OL-INC-500. Only the next list can remove
     // the stale ticket inserted after bootstrap.
     await act(async () => {

@@ -23,6 +23,7 @@ import {
 } from "./openmsp_data"
 import {
   isMspRole,
+  isPortalOnlyRole,
   isWorkspaceEligibleRole,
   type OidcPersonaRole,
 } from "./persona"
@@ -157,6 +158,7 @@ interface TicketContext {
   find: (tenant: string, id: string) => DemoWorkItem
   sla: Pick<ReturnType<typeof demoSla>, "assign" | "paused">
   resolve: (target: { tenantId: string; workItemId: string }) => void
+  subscribed: (tenant: string, uri: string) => boolean
   command: DemoCommand
 }
 
@@ -169,6 +171,7 @@ export function demoTickets({
   find,
   sla,
   resolve,
+  subscribed,
   command,
 }: TicketContext) {
   let nextTicket = 3000
@@ -284,6 +287,14 @@ export function demoTickets({
           Code.PermissionDenied,
         )
       const apply = () => {
+        if (
+          isPortalOnlyRole(role) &&
+          req.impactedCfsUris.some((uri) => !subscribed(req.tenantId, uri))
+        )
+          throw new ConnectError(
+            "A selected service is no longer subscribed. Refresh services and review the request.",
+            Code.FailedPrecondition,
+          )
         const code = prefix.get(kind)
         if (!code)
           throw new ConnectError(

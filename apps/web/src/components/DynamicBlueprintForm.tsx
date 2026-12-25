@@ -370,6 +370,7 @@ export function DynamicBlueprintForm(props: {
   readonly prefilledValues?: Record<string, unknown>
   readonly submitLabel: string
   readonly disabled?: boolean
+  readonly submitDisabled?: boolean
   readonly onSubmitValidated: (
     normalizedPayload: Record<string, unknown>,
   ) => Promise<void> | void
@@ -428,7 +429,13 @@ export function DynamicBlueprintForm(props: {
   const form = useForm({
     defaultValues: initialBundle.values,
     onSubmit: async ({ value }) => {
-      if (!parsedSchemaResult.ok || submitting || props.disabled) return
+      if (
+        !parsedSchemaResult.ok ||
+        submitting ||
+        props.disabled ||
+        props.submitDisabled
+      )
+        return
       setSubmitError(null)
 
       const nextErrors = new Map<string, string>()
@@ -942,7 +949,7 @@ export function DynamicBlueprintForm(props: {
         <Button
           type="submit"
           variant="primary"
-          disabled={submitting || props.disabled}
+          disabled={submitting || props.disabled || props.submitDisabled}
         >
           {submitting ? "Submitting…" : props.submitLabel}
         </Button>

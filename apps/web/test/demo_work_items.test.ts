@@ -16,8 +16,23 @@ const ticket = {
   visibility: VisibilityTier.PUBLIC_REQUESTER,
   priority: 1,
   primaryResourceUri: "sid:resource:printer",
-  impactedCfsUris: ["sid:cfs:print"],
+  impactedCfsUris: ["sid:cfs:oslologistics:fleet-routing"],
 }
+
+it("checks every selected service against the requester’s current subscriptions", async () => {
+  const { topology, operations } = createDemoFallbackClients({
+    getCurrentPersona: () => maja,
+  })
+  const { services } = await topology.listPortalServices({ tenantId })
+  expect(services.map((s) => s.sidUri)).toEqual(ticket.impactedCfsUris)
+  await expect(
+    operations.createWorkItem({
+      ...ticket,
+      impactedCfsUris: [...ticket.impactedCfsUris, "sid:cfs:other"],
+    }),
+  ).rejects.toMatchObject({ code: Code.FailedPrecondition })
+  expect((await operations.listWorkItems({})).items).toHaveLength(1)
+})
 
 it("filters the visible tickets before taking a stable page", async () => {
   const { operations } = createDemoFallbackClients({
@@ -42,7 +57,7 @@ it("filters the visible tickets before taking a stable page", async () => {
     lifecycleStates: [" open "],
     searchQuery: "%_",
     requesterPseudonymId: maja.actorId,
-    impactedCfsUri: "sid:cfs:print",
+    impactedCfsUri: "sid:cfs:oslologistics:fleet-routing",
   })
   expect(matches.items.map((row) => row.id)).toEqual([workItem!.id])
   expect(matches.page?.totalCount).toBe(1n)

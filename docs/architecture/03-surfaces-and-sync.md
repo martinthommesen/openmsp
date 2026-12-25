@@ -172,6 +172,12 @@ Editing, deleting and sharing require the version opened in the reader. On confl
 
 Use **Open a ticket** to report a problem with an existing service. **Place order** requests a new service. A related service links the request to an existing service without changing it. The catalog and studio preview use the same schema and field validation. If the selected revision changes while editing, review the new revision before submitting.
 
+**Subscribed services** lists the services linked to this organization. **Open incident** means a visible, active incident references the service. This list does not measure uptime. **Refresh services** checks subscriptions without clearing an order or a support draft.
+
+**Affected service** on a ticket and **Related service** on an order are optional. If a subscription check fails or the service disappears, the form keeps the selection and waits for you to refresh, choose another service or explicitly select **No specific service**. Changing a selection changes the request. If the previous attempt did not return a confirmation, check **Tickets and orders** first to avoid a duplicate.
+
+For `CreateWorkItem`, requesters and client approvers can supply only `impacted_cfs_uris` from `ListPortalServices` for the same organization. A missing subscription returns `FailedPrecondition` before creating a new record. A retry of a confirmed command returns its saved receipt after the normal ticket access checks. A subscription change does not rewrite older tickets.
+
 Unavailable services stay visible. **Check availability** refreshes the catalog and **Ask support** opens the ticket form. Operators can check the published workflow and the tenant’s connector in the [fulfillment guide](../operations/service-orders.md).
 
 Expand a service order in the portal or open it in triage to see each item’s action and progress. Fulfillment controls the order state. If rollback fails, check which changes are still in place before requesting the service again.

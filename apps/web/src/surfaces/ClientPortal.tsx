@@ -2,7 +2,11 @@ import { TicketTimeline } from "../components/TicketTimeline"
 import { useTicketNotes } from "../components/useTicketNotes"
 import { ArticleReader, ArticleResult } from "../components/KnowledgeArticle"
 import { isVisibleArticle } from "../runtime/knowledge"
-import { topologyScope } from "../runtime/topology"
+import {
+  SubscriptionList,
+  ServiceAssociation,
+  usePortalServices,
+} from "../components/portal/Subscriptions"
 import { isMspRole } from "../runtime/persona"
 import { formatCompliance } from "../runtime/usage_statement"
 import {
@@ -51,7 +55,6 @@ import {
   workItemStateLabel,
   workItemTone,
   getControlPlaneAuthConfig,
-  isTerminalWorkItemState,
   isWorkspaceEligibleRole,
   personaCacheKey,
   projectWorkItemMutationResponse,
@@ -166,45 +169,6 @@ const styles = stylex.create({
     flex: "1 1 14rem",
   },
 })
-
-function ServiceAssociation({
-  label,
-  services,
-  value,
-  disabled,
-  onChange,
-}: {
-  label: string
-  services: ReadonlyArray<{ sidUri: string; displayName: string }>
-  value: string
-  disabled: boolean
-  onChange: (uri: string) => void
-}) {
-  const hint = useId()
-  if (!services.length) return null
-  return (
-    <label {...stylex.props(ui.label)}>
-      <span>{label} (optional)</span>
-      <select
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
-        aria-describedby={hint}
-        {...stylex.props(ui.field, ui.full)}
-      >
-        <option value="">No specific service</option>
-        {services.map((cfs) => (
-          <option key={cfs.sidUri} value={cfs.sidUri}>
-            {cfs.displayName || cfs.sidUri}
-          </option>
-        ))}
-      </select>
-      <span id={hint} {...stylex.props(ui.meta)}>
-        Links this request to an existing service. The service stays unchanged.
-      </span>
-    </label>
-  )
-}
 
 interface PortalScopedDraft {
   readonly intentInput: string
@@ -358,29 +322,11 @@ export function ClientPortal() {
     }
   }, [draft, cancel])
 
-  const cfsQuery = useQuery({
-    queryKey: [...topologyScope(persona, effectiveTenantId), "portal-services"],
-    enabled: Boolean(effectiveTenantId),
-    queryFn: ({ signal }) =>
-      runWithResilientRpc(
-        "TopologyService.ListPortalServices",
-        (c, rpcSignal) =>
-          c.topology.listPortalServices(
-            {
-              tenantId: effectiveTenantId,
-            },
-            { signal: rpcSignal },
-          ),
-        { signal },
-      ),
-  })
-
-  const subscribedServices = cfsQuery.data?.services ?? []
-
-  const serviceFor = (uri: string) =>
-    subscribedServices.some((service) => service.sidUri === uri) ? uri : ""
-  const relatedService = serviceFor(currentDraft.relatedService)
-  const affectedService = serviceFor(currentDraft.affectedService)
+  const subscriptions = usePortalServices(persona, effectiveTenantId)
+  const relatedService = subscriptions.association(currentDraft.relatedService)
+  const affectedService = subscriptions.association(
+    currentDraft.affectedService,
+  )
 
   const ticketRefresh = useQuery({
     queryKey: [
@@ -585,11 +531,12 @@ export function ClientPortal() {
       !effectiveTenantId ||
       orderSubmitting ||
       submittedOrder ||
+      relatedService.problem ||
       catalogQuery.isError
     )
       return
     setFormError(null)
-    const impactedUris = relatedService ? [relatedService] : []
+    const impactedUris = relatedService.uri ? [relatedService.uri] : []
     const charsJson = JSON.stringify(validatedFields)
     const primarySlug =
       String(
@@ -641,7 +588,8 @@ export function ClientPortal() {
 
   const handleCreateSupportTicket = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!effectiveTenantId || ticketSubmitting) return
+    if (!effectiveTenantId || ticketSubmitting || affectedService.problem)
+      return
     const trimmedTitle = currentDraft.supportTitle.trim()
     if (!trimmedTitle) return
 
@@ -649,7 +597,7 @@ export function ClientPortal() {
     setTicketError(undefined)
     const capturedDescription =
       currentDraft.supportDescription.trim() || trimmedTitle
-    const impactedUris = affectedService ? [affectedService] : []
+    const impactedUris = affectedService.uri ? [affectedService.uri] : []
 
     setFormError(null)
     try {
@@ -677,7 +625,7 @@ export function ClientPortal() {
         capturedScope,
       )
       setIntentFeedback(
-        `Opened Support Ticket ${item.displayKey}. You can attach diagnostic files below.`,
+        `Opened Support Ticket ${item.displayKey}. See Tickets and orders for updates and files.`,
       )
     } catch (err) {
       if (activeScope.current !== draft) return
@@ -719,7 +667,6 @@ export function ClientPortal() {
       primaryColorHex={activeTenant?.whiteLabelConfig?.primaryColorHex}
     >
       <div {...stylex.props(styles.portalShell)}>
-
         <header {...stylex.props(styles.header)}>
           <div {...stylex.props(ui.brand)}>
             <h1 {...stylex.props(styles.brandTitle)}>
@@ -810,61 +757,10 @@ export function ClientPortal() {
             <div {...stylex.props(ui.columns)}>
               {/* Left Column: Subscribed Services + Prod Co-Sign Queue + Active Requests & Attachments */}
               <section {...stylex.props(ui.panel)}>
-                <div {...stylex.props(ui.panelHeader)}>
-                  <h2 {...stylex.props(ui.heading)}>Subscribed Services</h2>
-                  {cfsQuery.isPending ? (
-                    <StatusBadge tone="neutral">Loading</StatusBadge>
-                  ) : cfsQuery.isError ? (
-                    <StatusBadge tone="critical">Query Failed</StatusBadge>
-                  ) : (
-                    <StatusBadge tone="accent">
-                      {subscribedServices.length} Active
-                    </StatusBadge>
-                  )}
-                </div>
-
-                {cfsQuery.isError ? (
-                  <InlineAlert
-                    tone="error"
-                    message={
-                      cfsQuery.error instanceof Error
-                        ? cfsQuery.error.message
-                        : "Failed to load subscribed services."
-                    }
-                  />
-                ) : null}
-
-                {!cfsQuery.isPending &&
-                !cfsQuery.isError &&
-                subscribedServices.length === 0 ? (
-                  <p {...stylex.props(ui.meta)}>
-                    This organization has no subscriptions yet.
-                  </p>
-                ) : null}
-
-                {subscribedServices.map((cfs) => {
-                  const hasActiveIncident = clientVisibleItems.some(
-                    (wi) =>
-                      !isTerminalWorkItemState(wi.lifecycleState) &&
-                      wi.kind === WorkItemKind.TROUBLE_TICKET &&
-                      wi.impactedCfsUris.includes(cfs.sidUri),
-                  )
-                  return (
-                    <div key={cfs.sidUri} {...stylex.props(styles.cfsRow)}>
-                      <div>
-                        <strong>{cfs.displayName}</strong>
-                        <div {...stylex.props(styles.domainText)}>
-                          {cfs.sidUri}
-                        </div>
-                      </div>
-                      <StatusBadge
-                        tone={hasActiveIncident ? "critical" : "healthy"}
-                      >
-                        {hasActiveIncident ? "Degraded" : "Operational"}
-                      </StatusBadge>
-                    </div>
-                  )
-                })}
+                <SubscriptionList
+                  subscriptions={subscriptions}
+                  tickets={clientVisibleItems}
+                />
 
                 {pendingClientApprovals.length > 0 ? (
                   <>
@@ -941,7 +837,9 @@ export function ClientPortal() {
                           compact
                           aria-expanded={historyOpen}
                           aria-label={`History for ${wi.displayKey}`}
-                          onClick={() => setHistoryId(historyOpen ? null : wi.id)}
+                          onClick={() =>
+                            setHistoryId(historyOpen ? null : wi.id)
+                          }
                         >
                           History
                         </Button>
@@ -958,7 +856,9 @@ export function ClientPortal() {
                           Files
                         </Button>
                       </div>
-                      {historyOpen && <TicketTimeline key={wi.id} notes={notesFor(wi)} />}
+                      {historyOpen && (
+                        <TicketTimeline key={wi.id} notes={notesFor(wi)} />
+                      )}
                       {isSelected && (
                         <WorkItemAttachmentsPanel
                           tenantId={wi.tenantId}
@@ -973,10 +873,21 @@ export function ClientPortal() {
 
                 {usageStatementsQuery.isError &&
                 persona.role !== "client_requester" ? (
-                  <InlineAlert
-                    tone="error"
-                    message="Could not load the latest usage statement. Refresh to try again."
-                  />
+                  <div {...stylex.props(ui.actions)}>
+                    <InlineAlert
+                      tone="error"
+                      message="Could not load the latest usage statement."
+                    />
+                    <Button
+                      compact
+                      disabled={usageStatementsQuery.isFetching}
+                      onClick={() => void usageStatementsQuery.refetch()}
+                    >
+                      {usageStatementsQuery.isFetching
+                        ? "Checking statement…"
+                        : "Retry statement"}
+                    </Button>
+                  </div>
                 ) : null}
                 {latestUsageStatement && persona.role !== "client_requester" ? (
                   <>
@@ -1093,7 +1004,9 @@ export function ClientPortal() {
                           article={cite}
                           onRead={() => setReading(cite.id)}
                         />
-                        <div {...stylex.props(ui.actions, styles.citationActions)}>
+                        <div
+                          {...stylex.props(ui.actions, styles.citationActions)}
+                        >
                           <Button
                             compact
                             variant="primary"
@@ -1172,8 +1085,7 @@ export function ClientPortal() {
                     </label>
                     <ServiceAssociation
                       label="Affected service"
-                      services={subscribedServices}
-                      value={affectedService}
+                      selection={affectedService}
                       disabled={ticketSubmitting}
                       onChange={(affectedService) =>
                         patchCurrentDraft({ affectedService })
@@ -1190,7 +1102,11 @@ export function ClientPortal() {
                       <Button
                         type="submit"
                         variant="primary"
-                        disabled={ticketSubmitting || !effectiveTenantId}
+                        disabled={
+                          ticketSubmitting ||
+                          !effectiveTenantId ||
+                          !!affectedService.problem
+                        }
                       >
                         {ticketSubmitting
                           ? "Opening ticket…"
@@ -1274,7 +1190,11 @@ export function ClientPortal() {
                       </>
                     )}
                     {submittedOrder ? (
-                      <div ref={focusReceipt} tabIndex={-1} {...stylex.props(ui.formStack)}>
+                      <div
+                        ref={focusReceipt}
+                        tabIndex={-1}
+                        {...stylex.props(ui.formStack)}
+                      >
                         <InlineAlert
                           tone="healthy"
                           message={`Order ${submittedOrder} was submitted. Check its progress in Tickets and orders.`}
@@ -1324,8 +1244,7 @@ export function ClientPortal() {
                         )}
                         <ServiceAssociation
                           label="Related service"
-                          value={relatedService}
-                          services={subscribedServices}
+                          selection={relatedService}
                           disabled={orderSubmitting}
                           onChange={(relatedService) =>
                             patchCurrentDraft({ relatedService })
@@ -1345,6 +1264,7 @@ export function ClientPortal() {
                           disabled={
                             catalogQuery.isError || orderSubmitting || searching
                           }
+                          submitDisabled={!!relatedService.problem}
                           onSubmitValidated={handleSubmitDynamicCatalogOrder}
                         />
                       </>

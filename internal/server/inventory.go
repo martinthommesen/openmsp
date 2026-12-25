@@ -13,6 +13,37 @@ import (
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
+func (s *State) portalServices(ctx context.Context, sess postgres.SessionContext, tenant string) ([]graph.PortalService, error) {
+	if s.PGStore == nil {
+		return s.Graph.PortalServices(tenant), nil
+	}
+	services, err := s.PGStore.PortalServices(ctx, sess, tenant)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("could not check service subscriptions"))
+	}
+	return services, nil
+}
+
+func (s *State) checkSubscriptions(ctx context.Context, sess postgres.SessionContext, tenant string, uris []string) error {
+	if len(uris) == 0 {
+		return nil
+	}
+	services, err := s.portalServices(ctx, sess, tenant)
+	if err != nil {
+		return err
+	}
+	current := make(map[string]bool, len(services))
+	for _, service := range services {
+		current[service.URI] = true
+	}
+	for _, uri := range uris {
+		if !current[uri] {
+			return connect.NewError(connect.CodeFailedPrecondition, errors.New("a selected service is no longer subscribed. Refresh services and review the request"))
+		}
+	}
+	return nil
+}
+
 func (s *State) inventoryNodes(ctx context.Context, sess postgres.SessionContext, filter graph.NodeFilter) ([]graph.NodeSnapshot, error) {
 	if len(sess.AuthorizedTenantIDs) == 0 {
 		return nil, nil

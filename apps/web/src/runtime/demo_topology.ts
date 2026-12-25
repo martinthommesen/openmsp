@@ -190,7 +190,7 @@ export function demoTopology(
       Code.Aborted,
     )
   }
-  return {
+  const service = {
     listPortalServices(req) {
       const g = scope(req.tenantId, "portal")
       return { services: [{ sidUri: g.service, displayName: g.name }] }
@@ -357,4 +357,9 @@ export function demoTopology(
       })
     },
   } satisfies Partial<ServiceImpl<typeof TopologyService>>
+  return {
+    service,
+    subscribed: (tenant: string, uri: string) =>
+      scope(tenant, "portal").service === uri,
+  }
 }

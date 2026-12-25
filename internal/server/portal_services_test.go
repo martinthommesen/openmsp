@@ -1,12 +1,14 @@
 package server
 
 import (
+	"testing"
+
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
 	"github.com/martinthommesen/openmsp/internal/graph"
 	"github.com/martinthommesen/openmsp/internal/id"
-	"testing"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
 
 func TestRequesterPortalSubscriptions(t *testing.T) {
@@ -57,5 +59,70 @@ func TestRequesterPortalSubscriptions(t *testing.T) {
 	ticket, err := operations.CreateWorkItem(ctx, connect.NewRequest(&v1.CreateWorkItemRequest{IdempotencyKey: id.NewV7(), TenantId: tid, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Title: "Cannot connect", ImpactedCfsUris: []string{services[1].SidUri}}))
 	if err != nil || len(ticket.Msg.WorkItem.ImpactedCfsUris) != 1 || ticket.Msg.WorkItem.ImpactedCfsUris[0] != "sid:cfs:wifi" {
 		t.Fatalf("selected service not retained: %v, %v", ticket, err)
+	}
+}
+
+func TestTicketSubscriptionCheckedOnCreationNotReplay(t *testing.T) {
+	for _, mode := range []string{"memory", "postgres"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			st, _, _, _, _ := v101StartMemServer(t)
+			tenant := id.DemoTenantOsloLogisticsID
+			var sess postgres.SessionContext
+			if mode == "postgres" {
+				pg, scope, _ := postgresCommandState(t)
+				pg.Config, pg.TokenAuth = st.Config, st.TokenAuth
+				st, sess, tenant = pg, scope, scope.WriteTenantID
+			}
+			change := func(a graph.Assertion) {
+				t.Helper()
+				a.TenantID, a.SourceConnector = tenant, "order"
+				var err error
+				if st.PGStore == nil {
+					err = st.Graph.ApplyAssertion(a)
+				} else {
+					err = st.PGStore.UpsertGraphAssertion(ctx, sess, a)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const svc = "sid:cfs:orders"
+			const customer = "sid:party:customer"
+			change(graph.Assertion{Kind: "node_upsert", SubjectURI: customer, SubjectLayer: "party"})
+			change(graph.Assertion{Kind: "node_upsert", SubjectURI: svc, SubjectLayer: "customer_facing_service"})
+			link := graph.Assertion{Kind: "edge_upsert", SubjectURI: customer, SubjectLayer: "party", Predicate: "SUBSCRIBES_TO", ObjectURI: svc, ObjectLayer: "customer_facing_service"}
+			change(link)
+			cp := NewControlPlaneServer(st)
+			_, jwt := bearerOption(t, st, id.NewV7(), "client_requester", tenant)
+			create := func(key string, uris ...string) (*v1.WorkItem, error) {
+				res, err := cp.CreateWorkItem(ctx, v101AuthReq(&v1.CreateWorkItemRequest{
+					IdempotencyKey: key, TenantId: tenant, Title: "Orders delayed", ImpactedCfsUris: uris,
+				}, jwt))
+				if err != nil {
+					return nil, err
+				}
+				return res.Msg.WorkItem, nil
+			}
+			key := id.NewV7()
+			first, err := create(key, svc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = create(id.NewV7(), svc, "sid:cfs:other"); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("accepted a mix of current and missing subscriptions: %v", err)
+			}
+			link.Kind = "edge_retire"
+			change(link)
+			if replay, err := create(key, svc); err != nil || replay.Id != first.Id {
+				t.Fatalf("replay: %v %v", replay, err)
+			}
+			if _, err = create(id.NewV7(), svc); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("retired subscription: %v", err)
+			}
+			if _, err = create(id.NewV7()); err != nil {
+				t.Fatalf("ticket without a service: %v", err)
+			}
+		})
 	}
 }

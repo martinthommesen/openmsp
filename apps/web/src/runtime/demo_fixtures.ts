@@ -721,11 +721,12 @@ export const createDemoFallbackClients = (
       ...teamService,
     })
 
-    service(TopologyService, demoTopology(
+    const topology = demoTopology(
       [...SEEDED_WORK_ITEMS, SEEDED_ND_SOVEREIGN_WORK_ITEM],
       roleFor,
       demoCommand,
-    ))
+    )
+    service(TopologyService, topology.service)
 
     service(OperationsService, {
       ...demoTickets({
@@ -737,6 +738,7 @@ export const createDemoFallbackClients = (
         find: findVisibleTicket,
         sla,
         resolve: onCall.resolve,
+        subscribed: topology.subscribed,
         command: demoCommand,
       }),
       ...localAlarms.operations,
