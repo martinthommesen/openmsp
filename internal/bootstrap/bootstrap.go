@@ -918,7 +918,6 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		TargetRules: []*v1.SlaTargetRule{
 			{Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, Priority: 1, ResponseTargetSecs: 300, ResolutionTargetSecs: 3600},
 		},
-		Version: 1,
 	}); err != nil {
 		return Result{}, err
 	}

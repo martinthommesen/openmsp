@@ -56,7 +56,7 @@ func parseSCIMPlaintextToken(rawBearer string) (tenantID string, shaHex string, 
 
 func (s *ControlPlaneServer) CreateScimToken(ctx context.Context, req *connect.Request[v1.CreateScimTokenRequest]) (*connect.Response[v1.CreateScimTokenResponse], error) {
 	m := req.Msg
-	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (s *ControlPlaneServer) ListScimTokens(ctx context.Context, req *connect.Re
 
 func (s *ControlPlaneServer) RevokeScimToken(ctx context.Context, req *connect.Request[v1.RevokeScimTokenRequest]) (*connect.Response[v1.RevokeScimTokenResponse], error) {
 	m := req.Msg
-	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}

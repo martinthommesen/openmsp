@@ -131,6 +131,9 @@ var PostgresDirectoryGroups string
 //go:embed postgres/043_directory_access.sql
 var PostgresDirectoryAccess string
 
+//go:embed postgres/044_sla_revisions.sql
+var PostgresSLARevisions string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -194,5 +197,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "041_scim_token_receipts.sql", SQL: PostgresScimTokenReceipts},
 		{Version: "042_directory_groups.sql", SQL: PostgresDirectoryGroups},
 		{Version: "043_directory_access.sql", SQL: PostgresDirectoryAccess},
+		{Version: "044_sla_revisions.sql", SQL: PostgresSLARevisions},
 	}
 }

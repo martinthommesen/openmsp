@@ -90,7 +90,7 @@ func ParseCalendar(zone, rawWindows string, holidays []string) (Calendar, error)
 			return Calendar{}, fmt.Errorf("weekly_windows_json[%d] must specify at least one weekday", i)
 		}
 		for _, day := range w.Days {
-			if day < 0 || day > 7 {
+			if day < 1 || day > 7 {
 				return Calendar{}, fmt.Errorf("weekly_windows_json[%d] contains invalid weekday %d", i, day)
 			}
 			d := day % 7

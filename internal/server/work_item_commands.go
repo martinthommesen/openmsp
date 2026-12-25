@@ -63,7 +63,8 @@ func (s *ControlPlaneServer) prepareWorkItem(ctx context.Context, sess postgres.
 	now := timestamppb.Now()
 	orderItems := prepareOrderItems(msg, wiID, now)
 
-	schedule, err := s.State.resolveSLA(ctx, sess, msg.TenantId, strings.TrimSpace(msg.SlaPolicyId))
+	at := now.AsTime()
+	schedule, err := s.State.resolveSLA(ctx, sess, msg.TenantId, strings.ToLower(strings.TrimSpace(msg.SlaPolicyId)), &at)
 	if err != nil {
 		return nil, rules, err
 	}
@@ -306,7 +307,7 @@ func (s *ControlPlaneServer) applyWorkItemEdit(ctx context.Context, sess postgre
 		return err
 	}
 	if m.SlaPolicyId != nil {
-		return s.State.changeTicketPolicy(ctx, sess, wi, strings.TrimSpace(*m.SlaPolicyId))
+		return s.State.changeTicketPolicy(ctx, sess, wi, strings.ToLower(strings.TrimSpace(*m.SlaPolicyId)))
 	}
 	return nil
 }

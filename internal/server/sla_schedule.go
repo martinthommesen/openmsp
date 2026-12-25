@@ -31,22 +31,22 @@ func (s *State) workItemSLA(ctx context.Context, sess postgres.SessionContext, w
 	if wi.SlaPolicyId == "" {
 		return slaSchedule{}, nil
 	}
-	return s.resolveSLA(ctx, sess, wi.TenantId, wi.SlaPolicyId)
+	return s.resolveSLA(ctx, sess, wi.TenantId, wi.SlaPolicyId, nil)
 }
 
 // Callers hold the state lock for the in-memory store.
-func (s *State) resolveSLA(ctx context.Context, sess postgres.SessionContext, tenantID, policyID string) (slaSchedule, error) {
+func (s *State) resolveSLA(ctx context.Context, sess postgres.SessionContext, tenantID, policyID string, assignAt *time.Time) (slaSchedule, error) {
 	var policy *v1.SlaPolicy
 	var calendar *v1.BusinessCalendar
 	if s.PGStore != nil {
 		var err error
-		policy, calendar, err = s.PGStore.ResolveSLASchedule(ctx, sess, tenantID, policyID)
+		policy, calendar, err = s.PGStore.ResolveSLASchedule(ctx, sess, tenantID, policyID, assignAt)
 		if err != nil {
 			return slaSchedule{}, mapStoreErrorToConnect(err)
 		}
 	} else {
 		for _, pol := range s.slaPolicies[tenantID] {
-			if policyID != "" && pol.Id != policyID {
+			if (policyID != "" && pol.Id != policyID) || (assignAt != nil && !sla.CanAssign(pol, *assignAt)) {
 				continue
 			}
 			if policy == nil || pol.Name < policy.Name || (pol.Name == policy.Name && pol.Id < policy.Id) {
@@ -63,7 +63,7 @@ func (s *State) resolveSLA(ctx context.Context, sess postgres.SessionContext, te
 		}
 	}
 	if policyID != "" && policy == nil {
-		return slaSchedule{}, connect.NewError(connect.CodeInvalidArgument, errors.New("SLA policy not found for this tenant"))
+		return slaSchedule{}, connect.NewError(connect.CodeInvalidArgument, errors.New("no active SLA policy with that ID in this tenant"))
 	}
 	return newSLASchedule(policy, calendar)
 }
@@ -75,7 +75,8 @@ func (s *State) changeTicketPolicy(ctx context.Context, sess postgres.SessionCon
 	var schedule slaSchedule
 	if next != "" {
 		var err error
-		schedule, err = s.resolveSLA(ctx, sess, wi.TenantId, next)
+		at := wi.UpdatedAt.AsTime()
+		schedule, err = s.resolveSLA(ctx, sess, wi.TenantId, next, &at)
 		if err != nil {
 			return err
 		}

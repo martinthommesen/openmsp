@@ -484,6 +484,13 @@ type tenantScope struct {
 	session postgres.SessionContext
 }
 
+func (s *State) adminCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
+	if strings.TrimSpace(key) == "" {
+		return tenantScope{}, connect.NewError(connect.CodeInvalidArgument, errors.New("an idempotency key is required"))
+	}
+	return s.tenantScope(ctx, h, tenant, PermManageTenantAdmin, true)
+}
+
 func (s *State) tenantScope(ctx context.Context, h http.Header, tenant string, permission Permission, write bool) (tenantScope, error) {
 	caller, err := s.AuthenticateRequest(ctx, h)
 	if err != nil {

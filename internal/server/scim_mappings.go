@@ -18,7 +18,7 @@ import (
 
 func (s *ControlPlaneServer) UpsertScimGroupRoleMapping(ctx context.Context, req *connect.Request[v1.UpsertScimGroupRoleMappingRequest]) (*connect.Response[v1.UpsertScimGroupRoleMappingResponse], error) {
 	m := req.Msg
-	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func (s *State) assignScimRole(ctx context.Context, scope tenantScope, row *v1.S
 
 func (s *ControlPlaneServer) DeleteScimGroupRoleMapping(ctx context.Context, req *connect.Request[v1.DeleteScimGroupRoleMappingRequest]) (*connect.Response[v1.DeleteScimGroupRoleMappingResponse], error) {
 	m := req.Msg
-	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}

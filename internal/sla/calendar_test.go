@@ -73,7 +73,7 @@ func TestDaylightSavingLocalWindows(t *testing.T) {
 }
 
 func TestDeadlinesCountRepeatedMinutesButSkipNonexistentMinutes(t *testing.T) {
-	c := mustCalendar(t, "Europe/Oslo", `[{"days":[0],"start":"02:10","end":"02:40"}]`, nil)
+	c := mustCalendar(t, "Europe/Oslo", `[{"days":[7],"start":"02:10","end":"02:40"}]`, nil)
 	spring := time.Date(2026, 3, 29, 0, 0, 0, 0, time.UTC)
 	fall := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
 	if got := c.ActiveSeconds(spring, spring.Add(4*time.Hour)); got != 0 {

@@ -20,7 +20,7 @@ func ticketClockTx(ctx context.Context, tx pgx.Tx, tenant, policy string) (sla.C
 	if policy == "" {
 		return sla.Clock{}, nil
 	}
-	pol, cal, err := resolveSLAScheduleTx(ctx, tx, tenant, policy)
+	pol, cal, err := resolveSLAScheduleTx(ctx, tx, tenant, policy, nil)
 	if err != nil {
 		return sla.Clock{}, err
 	}

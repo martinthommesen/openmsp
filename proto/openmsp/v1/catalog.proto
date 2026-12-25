@@ -106,6 +106,7 @@ message BusinessCalendar {
   string iana_timezone = 4;
   string weekly_windows_json = 5;
   repeated string holiday_iso_dates = 6;
+  int64 version = 7;
 }
 
 message SlaTargetRule {
@@ -300,6 +301,9 @@ message UpsertBusinessCalendarRequest {
   string iana_timezone = 4;
   string weekly_windows_json = 5;
   repeated string holiday_iso_dates = 6;
+  // Omit both to create. Send the saved ID and version to edit.
+  string calendar_id = 7;
+  int64 expected_version = 8;
 }
 
 message UpsertBusinessCalendarResponse {
@@ -320,6 +324,8 @@ message ListBusinessCalendarsResponse {
 message DeleteBusinessCalendarRequest {
   string tenant_id = 1;
   string calendar_id = 2;
+  int64 expected_version = 3;
+  string idempotency_key = 4;
 }
 
 message DeleteBusinessCalendarResponse {
@@ -338,6 +344,8 @@ message UpsertSlaPolicyRequest {
   repeated SlaTargetRule target_rules = 9;
   repeated string pause_on_states = 10;
   string breach_routing_spec_json = 11;
+  // Omit this and expected_version to create. Send both to edit.
+  string sla_policy_id = 12;
 }
 
 message UpsertSlaPolicyResponse {
@@ -367,6 +375,8 @@ message ListSlaPoliciesResponse {
 message DeleteSlaPolicyRequest {
   string tenant_id = 1;
   string sla_policy_id = 2;
+  int64 expected_version = 3;
+  string idempotency_key = 4;
 }
 
 message DeleteSlaPolicyResponse {

@@ -23,6 +23,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/oncall"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
+	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/subject"
 	"github.com/martinthommesen/openmsp/internal/temporal"
@@ -78,11 +79,11 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
-	case errors.Is(err, oncall.ErrTarget):
+	case errors.Is(err, sla.ErrInvalid), errors.Is(err, sla.ErrCalendarNotFound), errors.Is(err, oncall.ErrTarget):
 		return connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, oncall.ErrNameTaken):
+	case errors.Is(err, sla.ErrNameTaken), errors.Is(err, oncall.ErrNameTaken):
 		return connect.NewError(connect.CodeAlreadyExists, err)
-	case errors.Is(err, oncall.ErrScheduleInUse), errors.Is(err, oncall.ErrUnavailable):
+	case errors.Is(err, sla.ErrReferenced), errors.Is(err, oncall.ErrScheduleInUse), errors.Is(err, oncall.ErrUnavailable):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, tenancy.ErrProtectedTenant), errors.Is(err, tenancy.ErrForensicHold), errors.Is(err, tenancy.ErrDirectoryClosed):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

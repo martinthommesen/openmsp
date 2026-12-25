@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -24,13 +23,6 @@ import (
 // additional user roles require an MSP caller and an individual subject.
 var groupRelations = []string{"client_admin", "client_operator", "client_approver", "client_requester", "client_lockbox_approver"}
 var userPartyRelations = append(slices.Clone(groupRelations), "eligible_jit_operator", "msp_jit_peer_approver")
-
-func (s *State) partyCommandScope(ctx context.Context, h http.Header, tenant, key string) (tenantScope, error) {
-	if strings.TrimSpace(key) == "" {
-		return tenantScope{}, connect.NewError(connect.CodeInvalidArgument, errors.New("an idempotency key is required"))
-	}
-	return s.tenantScope(ctx, h, tenant, PermManageTenantAdmin, true)
-}
 
 func (s *State) managedTeamLocked(tenant, team string) bool {
 	for _, g := range s.scimExternalIds[tenant] {
@@ -53,7 +45,7 @@ func (s *State) manualTeamLocked(tenant, team string) error {
 
 func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Request[v1.UpsertTeamRequest]) (*connect.Response[v1.UpsertTeamResponse], error) {
 	m := req.Msg
-	scope, err := s.State.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := s.State.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +160,7 @@ func (s *ControlPlaneServer) ListPartyRoles(ctx context.Context, req *connect.Re
 
 func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Request[v1.DeleteTeamRequest]) (*connect.Response[v1.DeleteTeamResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +210,7 @@ func (s *State) checkGrantLocked(tenant, user string) error {
 
 func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Request[v1.SetTeamMemberRequest]) (*connect.Response[v1.SetTeamMemberResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -283,7 +275,7 @@ func (s *State) applyPartyRole(ctx context.Context, scope tenantScope, role *v1.
 
 func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.Request[v1.UpsertPartyRoleRequest]) (*connect.Response[v1.UpsertPartyRoleResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -337,7 +329,7 @@ func (s *ControlPlaneServer) UpsertPartyRole(ctx context.Context, req *connect.R
 
 func (s *ControlPlaneServer) RevokePartyRole(ctx context.Context, req *connect.Request[v1.RevokePartyRoleRequest]) (*connect.Response[v1.RevokePartyRoleResponse], error) {
 	m, st := req.Msg, s.State
-	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +388,7 @@ func (st *State) clearAssignmentLocked(tenant, kind, objectID string) {
 
 func (s *ControlPlaneServer) UpsertSubUnit(ctx context.Context, req *connect.Request[v1.UpsertSubUnitRequest]) (*connect.Response[v1.UpsertSubUnitResponse], error) {
 	st, m := s.State, req.Msg
-	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +467,7 @@ func (s *ControlPlaneServer) ListSubUnits(ctx context.Context, req *connect.Requ
 
 func (s *ControlPlaneServer) DeleteSubUnit(ctx context.Context, req *connect.Request[v1.DeleteSubUnitRequest]) (*connect.Response[v1.DeleteSubUnitResponse], error) {
 	st, m := s.State, req.Msg
-	scope, err := st.partyCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
+	scope, err := st.adminCommandScope(ctx, req.Header(), m.TenantId, m.IdempotencyKey)
 	if err != nil {
 		return nil, err
 	}

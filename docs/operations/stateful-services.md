@@ -124,13 +124,27 @@ FROM attachment_cleanup WHERE due_at <= now();
 
 ## SLA calendars
 
-A new ticket uses the selected policy's business hours and holidays immediately. If no policy ID is supplied, OpenMSP selects the tenant's first policy by name in byte order. A ticket with no policy, or a policy without a calendar, uses continuous time. Tickets created without a policy stay on continuous time if a policy is later added.
+A new ticket uses the selected policy's business hours and holidays immediately. An explicit policy must belong to the tenant and be active at assignment. Without an ID, OpenMSP chooses the tenant's first active policy by name in byte order. The start is inclusive and the end exclusive. Expiry prevents new assignments. Existing tickets retain their policy, calendar and targets. A ticket with no policy, or a policy without a calendar, uses continuous time. Tickets created without a policy stay on continuous time if a policy is later added.
+
+Targets match work type and priority. An unspecified type or zero priority matches any value. A matching type takes precedence over a matching priority. An exact pair takes precedence over both. Set at least one positive duration in seconds per rule. Zero omits that metric. Unmatched items get a one-hour resolution target. The tier label does not change these rules. Configure paging in the tenant's escalation policies.
 
 Use local 24-hour `HH:MM` for each window. Day 1 is Monday and 7 is Sunday. An end earlier than the start crosses midnight. Use `00:00` to `24:00` for a full day. Windows that overlap count once. Holidays exclude their entire local date, including the early hours of a shift started the day before. A repeated hour counts twice and a skipped hour contributes no time. An empty window list keeps the whole week open except for holidays.
 
 Changing the policy on a ticket preserves the original target and charges elapsed business time to the previous calendar through the edit. The new hours and pause rules take effect immediately. Set `sla_policy_id` to an empty string to switch that ticket to continuous time. Editing a shared calendar in place takes effect at the next observation from the last recorded clock position.
 
 An empty pause list uses all holds. Explicit pause states also apply when a ticket first opens. A hold before the deadline suspends the projection until the timer resumes. At or after the deadline the monitor records a breach once, even if the ticket just entered a hold. Completion freezes the result even when the ticket reopens.
+
+### Calendar and policy cutover
+
+Stop writers and take a backup before migration `044_sla_revisions.sql`. With visibility across tenants, check for policies that violate the new constraints and correct them with the tenant owner. Check older policy targets for duplicate type and priority pairs or nonpositive durations before editing. The migration preserves existing obligations.
+
+```sql
+SELECT tenant_id, id, name, version, valid_from, valid_until
+FROM public.sla_policies
+WHERE version < 1 OR valid_until <= valid_from;
+```
+
+Migration 044 gives each calendar version 1, changes Sunday from 0 to ISO day 7 in existing windows and prevents deletion of referenced calendars and policies. Deploy the server, generated clients and console together. Create with a new idempotency key and no record ID or expected version. To edit or delete, send the saved `calendar_id` or `sla_policy_id`, the positive `expected_version` and a new key. Retry the identical request with its original key after a lost reply. Refresh and review a version conflict before editing again. Names are unique within each tenant and record type. Move references explicitly before deletion.
 
 Before switching releases, stop the old writers, let the relay catch up and reload open consoles. The relay and console use complete, per-ticket timer snapshots at the ticket’s version. A stale local projection without these fields requires a fresh snapshot.
 

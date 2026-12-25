@@ -22,15 +22,15 @@ func TestResolveSLAScheduleUsesOnlyTheSelectedCalendar(t *testing.T) {
 		}
 	}
 	for _, requested := range []string{"", office.Id} {
-		pol, c, err := st.ResolveSLASchedule(ctx, sess, tenant, requested)
+		pol, c, err := st.ResolveSLASchedule(ctx, sess, tenant, requested, nil)
 		if err != nil || pol.GetId() != office.Id || len(pol.TargetRules) != 1 || pol.TargetRules[0].ResolutionTargetSecs != 3600 || c.GetId() != cal.Id || c.IanaTimezone != cal.IanaTimezone || len(c.HolidayIsoDates) != 1 || c.HolidayIsoDates[0] != "2026-05-18" {
 			t.Fatalf("business schedule: %v %v %v", pol, c, err)
 		}
 	}
-	if p, c, err := st.ResolveSLASchedule(ctx, sess, tenant, always.Id); err != nil || p.GetId() != always.Id || c != nil {
+	if p, c, err := st.ResolveSLASchedule(ctx, sess, tenant, always.Id, nil); err != nil || p.GetId() != always.Id || c != nil {
 		t.Fatalf("continuous schedule: %v %v %v", p, c, err)
 	}
-	if p, c, err := st.ResolveSLASchedule(ctx, sess, tenant, id.NewV7()); err != nil || p != nil || c != nil {
+	if p, c, err := st.ResolveSLASchedule(ctx, sess, tenant, id.NewV7(), nil); err != nil || p != nil || c != nil {
 		t.Fatalf("unknown policy: %v %v %v", p, c, err)
 	}
 }
