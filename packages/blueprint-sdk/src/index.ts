@@ -1,13 +1,15 @@
 import { AutonomyTier, BlueprintKind, BlueprintStatus, DEMO_IDS, newUuidV7 } from "@openmsp/rpc-contracts"
 import { Data, Effect, JSONSchema, Schema } from "effect"
 
+import { applyOverride } from "./override.js"
 import {
   type JsonSchemaPropertySpec,
-  type NormalizedBlueprintPropertySpec,
+  hasLiteralChoices,
   parseAndNormalizeBlueprintSchema,
   isValidUuid,
 } from "./validation.js"
 
+export { mergeBlueprintOverride } from "./override.js"
 export { parseBlueprintPayload, stringifyBlueprintPayload } from "./payload.js"
 
 export {
@@ -16,6 +18,7 @@ export {
   type BlueprintSchemaValidationFailure,
   type BlueprintSchemaValidationResult,
   type BlueprintSchemaValidationSuccess,
+  blueprintValueType,
   coerceBlueprintFieldValue,
   conjoinNormalizedProperties,
   countUnicodeCodePoints,
@@ -96,7 +99,10 @@ export interface CompiledBlueprintManifest {
 }
 
 export interface TenantPropertyConstraint {
-  readonly enum?: ReadonlyArray<string>
+  readonly enum?: ReadonlyArray<string | number | boolean>
+  readonly anyOf?: ReadonlyArray<JsonSchemaPropertySpec>
+  readonly oneOf?: ReadonlyArray<JsonSchemaPropertySpec>
+  readonly allOf?: ReadonlyArray<JsonSchemaPropertySpec>
   readonly const?: string | number | boolean
   readonly minimum?: number
   readonly maximum?: number
@@ -322,7 +328,15 @@ const flattenRootJsonSchemaRef = (
         const prevProps = isRecord(merged["properties"])
           ? (merged["properties"] as Record<string, unknown>)
           : {}
-        merged["properties"] = { ...prevProps, ...v }
+        merged["properties"] = {
+          ...prevProps,
+          ...Object.fromEntries(
+            Object.entries(v).map(([name, field]) => [
+              name,
+              Object.hasOwn(prevProps, name) ? { allOf: [prevProps[name], field] } : field,
+            ]),
+          ),
+        }
         continue
       }
       if (k === "additionalProperties" && typeof v === "boolean") {
@@ -382,7 +396,7 @@ const flattenRootJsonSchemaRef = (
   }
 
   if (reachable.size > 0) {
-    const retainedDefs: Record<string, unknown> = {}
+    const retainedDefs: Record<string, unknown> = Object.create(null)
     for (const defKey of reachable) {
       if (Object.hasOwn(allDefs, defKey)) {
         retainedDefs[defKey] = allDefs[defKey]
@@ -394,35 +408,6 @@ const flattenRootJsonSchemaRef = (
   }
 
   return { ok: true, schema: flattened }
-}
-
-const extractBaseAllowedStringLiterals = (
-  prop: NormalizedBlueprintPropertySpec,
-): ReadonlySet<string> | null => {
-  if (prop.enum && prop.enum.length > 0) {
-    if (prop.enum.every((v) => typeof v === "string")) {
-      return new Set(prop.enum as ReadonlyArray<string>)
-    }
-    return null
-  }
-  if (typeof prop.const === "string") {
-    return new Set([prop.const])
-  }
-  const branches = prop.anyOf ?? prop.oneOf
-  if (branches && branches.length > 0) {
-    const collected = new Set<string>()
-    for (const branch of branches) {
-      const branchLiterals = extractBaseAllowedStringLiterals(branch)
-      if (!branchLiterals) {
-        return null
-      }
-      for (const lit of branchLiterals) {
-        collected.add(lit)
-      }
-    }
-    return collected
-  }
-  return null
 }
 
 export const defineBlueprint = <A, I>(
@@ -661,7 +646,7 @@ export const compileTenantOverridePatchJson = (
       )
     }
 
-    const patchProperties: Record<string, Record<string, unknown>> = {}
+    const patchProperties: Record<string, JsonSchemaPropertySpec> = Object.create(null)
 
     for (const [field, constraint] of Object.entries(manifest.propertyConstraints ?? {})) {
       const baseProp = normalizedBase.properties.get(field)
@@ -675,356 +660,21 @@ export const compileTenantOverridePatchJson = (
         )
       }
 
-      const propPatch: Record<string, unknown> = {}
-      if (baseProp.type) {
-        propPatch["type"] = baseProp.type
+      if (constraint.enum && !hasLiteralChoices(baseProp)) {
+        return yield* Effect.fail(
+          new BlueprintSubtypeViolationError({
+            blueprintKey: base.key,
+            field,
+            reason: `Cannot narrow choices on a field without a published choice list: "${field}"`,
+          }),
+        )
       }
-      if (constraint.title !== undefined) {
-        propPatch["title"] = constraint.title
-      }
-      if (constraint.description !== undefined) {
-        propPatch["description"] = constraint.description
-      }
-
-      if (constraint.enum !== undefined) {
-        if (constraint.enum.length === 0) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: "Override enum constraint cannot be empty",
-            }),
-          )
-        }
-        const allowedSet = extractBaseAllowedStringLiterals(baseProp)
-        if (!allowedSet) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Cannot apply enum override to non-enum/literal base property "${field}"`,
-            }),
-          )
-        }
-        for (const candidate of constraint.enum) {
-          if (!allowedSet.has(candidate)) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Enum value "${candidate}" widens Layer-1 enum [${Array.from(allowedSet).join(", ")}]`,
-              }),
-            )
-          }
-        }
-        propPatch["type"] = baseProp.type ?? "string"
-        propPatch["enum"] = [...constraint.enum]
-      }
-
-      if (constraint.const !== undefined) {
-        propPatch["const"] = constraint.const
-      }
-
-      const hasMin = constraint.minimum !== undefined
-      const hasMax = constraint.maximum !== undefined
-      const hasExMin = constraint.exclusiveMinimum !== undefined
-      const hasExMax = constraint.exclusiveMaximum !== undefined
-      if (hasMin || hasMax || hasExMin || hasExMax) {
-        const baseType = baseProp.type
-        if (baseType !== "number" && baseType !== "integer") {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Numeric bounds cannot be applied to non-numeric property "${field}" (type=${String(baseType)})`,
-            }),
-          )
-        }
-        const isInt = baseType === "integer"
-        for (const [boundName, boundVal] of [
-          ["minimum", constraint.minimum],
-          ["maximum", constraint.maximum],
-          ["exclusiveMinimum", constraint.exclusiveMinimum],
-          ["exclusiveMaximum", constraint.exclusiveMaximum],
-        ] as const) {
-          if (boundVal !== undefined) {
-            if (!Number.isFinite(boundVal) || (isInt && !Number.isInteger(boundVal))) {
-              return yield* Effect.fail(
-                new BlueprintSubtypeViolationError({
-                  blueprintKey: base.key,
-                  field,
-                  reason: `Override ${boundName} (${String(boundVal)}) must be a finite ${isInt ? "integer" : "number"}`,
-                }),
-              )
-            }
-          }
-        }
-
-        if (hasMin && hasMax && constraint.minimum! > constraint.maximum!) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override minimum (${constraint.minimum}) cannot exceed override maximum (${constraint.maximum})`,
-            }),
-          )
-        }
-        if (hasExMin && hasExMax && constraint.exclusiveMinimum! >= constraint.exclusiveMaximum!) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override exclusiveMinimum (${constraint.exclusiveMinimum}) must be less than exclusiveMaximum (${constraint.exclusiveMaximum})`,
-            }),
-          )
-        }
-
-        const baseMin = baseProp.minimum
-        const baseExMin = baseProp.exclusiveMinimum
-        const baseMax = baseProp.maximum
-        const baseExMax = baseProp.exclusiveMaximum
-
-        if (hasMin) {
-          const minVal = constraint.minimum!
-          if (baseMin !== undefined && minVal < baseMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override minimum (${minVal}) cannot be lower than base minimum (${baseMin})`,
-              }),
-            )
-          }
-          if (baseExMin !== undefined && minVal <= baseExMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override minimum (${minVal}) must be strictly greater than base exclusiveMinimum (${baseExMin})`,
-              }),
-            )
-          }
-          if (baseMax !== undefined && minVal > baseMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override minimum (${minVal}) exceeds base maximum (${baseMax})`,
-              }),
-            )
-          }
-          if (baseExMax !== undefined && minVal >= baseExMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override minimum (${minVal}) must be strictly less than base exclusiveMaximum (${baseExMax})`,
-              }),
-            )
-          }
-          propPatch["minimum"] = minVal
-        }
-
-        if (hasMax) {
-          const maxVal = constraint.maximum!
-          if (baseMax !== undefined && maxVal > baseMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override maximum (${maxVal}) cannot exceed base maximum (${baseMax})`,
-              }),
-            )
-          }
-          if (baseExMax !== undefined && maxVal >= baseExMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override maximum (${maxVal}) must be strictly less than base exclusiveMaximum (${baseExMax})`,
-              }),
-            )
-          }
-          if (baseMin !== undefined && maxVal < baseMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override maximum (${maxVal}) is below base minimum (${baseMin})`,
-              }),
-            )
-          }
-          if (baseExMin !== undefined && maxVal <= baseExMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override maximum (${maxVal}) must be strictly greater than base exclusiveMinimum (${baseExMin})`,
-              }),
-            )
-          }
-          propPatch["maximum"] = maxVal
-        }
-
-        if (hasExMin) {
-          const exMinVal = constraint.exclusiveMinimum!
-          if (baseExMin !== undefined && exMinVal < baseExMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override exclusiveMinimum (${exMinVal}) cannot be lower than base exclusiveMinimum (${baseExMin})`,
-              }),
-            )
-          }
-          if (baseMin !== undefined && exMinVal < baseMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override exclusiveMinimum (${exMinVal}) cannot be lower than base minimum (${baseMin})`,
-              }),
-            )
-          }
-          if (baseMax !== undefined && exMinVal >= baseMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override exclusiveMinimum (${exMinVal}) must be less than base maximum (${baseMax})`,
-              }),
-            )
-          }
-          propPatch["exclusiveMinimum"] = exMinVal
-        }
-
-        if (hasExMax) {
-          const exMaxVal = constraint.exclusiveMaximum!
-          if (baseExMax !== undefined && exMaxVal > baseExMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override exclusiveMaximum (${exMaxVal}) cannot exceed base exclusiveMaximum (${baseExMax})`,
-              }),
-            )
-          }
-          if (baseMax !== undefined && exMaxVal > baseMax) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override exclusiveMaximum (${exMaxVal}) cannot exceed base maximum (${baseMax})`,
-              }),
-            )
-          }
-          if (baseMin !== undefined && exMaxVal <= baseMin) {
-            return yield* Effect.fail(
-              new BlueprintSubtypeViolationError({
-                blueprintKey: base.key,
-                field,
-                reason: `Override exclusiveMaximum (${exMaxVal}) must be greater than base minimum (${baseMin})`,
-              }),
-            )
-          }
-          propPatch["exclusiveMaximum"] = exMaxVal
-        }
-      }
-
-      if (constraint.minLength !== undefined) {
-        if (!Number.isInteger(constraint.minLength) || constraint.minLength < 0) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override minLength must be a non-negative integer`,
-            }),
-          )
-        }
-        if (baseProp.minLength !== undefined && constraint.minLength < baseProp.minLength) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override minLength (${constraint.minLength}) cannot be lower than base minLength (${baseProp.minLength})`,
-            }),
-          )
-        }
-        propPatch["minLength"] = constraint.minLength
-      }
-      if (constraint.maxLength !== undefined) {
-        if (!Number.isInteger(constraint.maxLength) || constraint.maxLength < 0) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override maxLength must be a non-negative integer`,
-            }),
-          )
-        }
-        if (baseProp.maxLength !== undefined && constraint.maxLength > baseProp.maxLength) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override maxLength (${constraint.maxLength}) cannot exceed base maxLength (${baseProp.maxLength})`,
-            }),
-          )
-        }
-        propPatch["maxLength"] = constraint.maxLength
-      }
-      if (constraint.pattern !== undefined) {
-        propPatch["pattern"] = constraint.pattern
-      }
-      if (constraint.format !== undefined) {
-        if (
-          baseProp.format &&
-          baseProp.format !== constraint.format &&
-          !(baseProp.format === "uri" && (constraint.format === "url" || constraint.format === "https-url")) &&
-          !(baseProp.format === "url" && constraint.format === "https-url")
-        ) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override cannot change base format "${baseProp.format}" to "${constraint.format}"`,
-            }),
-          )
-        }
-        propPatch["format"] = constraint.format
-      }
-      if (constraint.minItems !== undefined) {
-        if (baseProp.minItems !== undefined && constraint.minItems < baseProp.minItems) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override minItems (${constraint.minItems}) cannot be lower than base minItems (${baseProp.minItems})`,
-            }),
-          )
-        }
-        propPatch["minItems"] = constraint.minItems
-      }
-      if (constraint.maxItems !== undefined) {
-        if (baseProp.maxItems !== undefined && constraint.maxItems > baseProp.maxItems) {
-          return yield* Effect.fail(
-            new BlueprintSubtypeViolationError({
-              blueprintKey: base.key,
-              field,
-              reason: `Override maxItems (${constraint.maxItems}) cannot exceed base maxItems (${baseProp.maxItems})`,
-            }),
-          )
-        }
-        propPatch["maxItems"] = constraint.maxItems
-      }
-      if (constraint.uniqueItems) {
-        propPatch["uniqueItems"] = true
-      }
-      if (constraint.items !== undefined) {
-        propPatch["items"] = constraint.items
-      }
-
-      patchProperties[field] = propPatch
+      const type =
+        baseProp.type ??
+        (constraint.enum?.length && constraint.enum.every((v) => typeof v === "string")
+          ? "string"
+          : undefined)
+      patchProperties[field] = type ? { type, ...constraint } : { ...constraint }
     }
 
     for (const [extraKey, extraSpec] of Object.entries(manifest.extraProperties ?? {})) {
@@ -1075,7 +725,7 @@ export const compileTenantOverridePatchJson = (
     }
 
     try {
-      parseAndNormalizeBlueprintSchema(patchSchema)
+      applyOverride(normalizedBase, patchSchema)
     } catch (err) {
       return yield* Effect.fail(
         new BlueprintSubtypeViolationError({
@@ -1158,14 +808,14 @@ export const K8sNamespaceCharacteristics = Schema.Struct({
     Schema.lessThanOrEqualTo(64),
   ).annotations({
     title: "CPU quota (cores)",
-    description: "Choose a whole number from 2 to 64.",
+    description: "All workloads in the namespace share this quota.",
   }),
   cost_center: Schema.String.pipe(
     Schema.minLength(3),
     Schema.maxLength(24),
   ).annotations({
     title: "Cost center",
-    description: "Use the 3–24 character code for your team.",
+    description: "Use the code for your team.",
   }),
 })
 
@@ -1251,7 +901,7 @@ export const JitRoleAccessCharacteristics = Schema.Struct({
     Schema.lessThanOrEqualTo(24),
   ).annotations({
     title: "Duration (hours)",
-    description: "Choose a whole number from 1 to 24.",
+    description: "Access expires automatically.",
   }),
   business_reason: Schema.String.pipe(
     Schema.minLength(8),

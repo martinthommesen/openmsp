@@ -5,7 +5,7 @@ import {
   parseAndNormalizeBlueprintSchema,
   validateBlueprintPayload,
 } from "@openmsp/blueprint-sdk"
-import { Button, InlineAlert } from "@openmsp/ui"
+import { Button, InlineAlert, LiveStatusRegion } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useForm } from "@tanstack/react-form"
@@ -19,6 +19,7 @@ import React, {
 } from "react"
 
 import { ui } from "./workspace.styles"
+import { useFieldFeedback } from "./ValidatedField"
 import {
   humanizeFieldKey,
   getUnionBranches,
@@ -143,6 +144,35 @@ const isIdentifierField = (key: string, spec: BlueprintPropertySpec): boolean =>
   key.includes("code") ||
   key.includes("center")
 
+function numberHint(spec: BlueprintPropertySpec, hasDescription: boolean) {
+  const whole = spec.type === "integer"
+  const kind = whole ? "whole number" : "number"
+  const { minimum, maximum, exclusiveMinimum, exclusiveMaximum } = spec
+  const above =
+    exclusiveMinimum !== undefined &&
+    (minimum === undefined || exclusiveMinimum >= minimum)
+  const below =
+    exclusiveMaximum !== undefined &&
+    (maximum === undefined || exclusiveMaximum <= maximum)
+  if (minimum !== undefined && maximum !== undefined && !above && !below)
+    return minimum === maximum
+      ? `Enter ${minimum}.`
+      : `Choose a ${kind} from ${minimum} to ${maximum}.`
+  const lower = above
+    ? `greater than ${exclusiveMinimum}`
+    : minimum !== undefined
+      ? `at least ${minimum}`
+      : ""
+  const upper = below
+    ? `less than ${exclusiveMaximum}`
+    : maximum !== undefined
+      ? `at most ${maximum}`
+      : ""
+  const bounds = [lower, upper].filter(Boolean).join(" and ")
+  if (bounds) return `Enter a ${kind} ${bounds}.`
+  return whole && !hasDescription ? "Enter a whole number." : ""
+}
+
 function choiceLabel(value: unknown, choices: readonly unknown[]) {
   if (typeof value === "boolean")
     return choices.some((other) => typeof other !== "boolean")
@@ -200,8 +230,8 @@ function BlueprintInput({
       ? control.items?.type === "boolean"
         ? "Separate true and false values with commas."
         : "Separate values with commas."
-      : control.type === "integer" && !description?.trim() && !options
-        ? "Enter a whole number."
+      : numeric && !options
+        ? numberHint(control, Boolean(description?.trim()))
         : ""
   const hint = [description?.trim(), inputHint].filter(Boolean).join(" ")
   const hintId = id + "-hint"
@@ -348,6 +378,8 @@ export function DynamicBlueprintForm(props: {
   ) => Promise<void> | void
 }) {
   const baseId = useId()
+  const [notice, announce] = useState("")
+  const { schedule, cancel, afterPress } = useFieldFeedback(announce)
   const controlRefs = useRef<Map<string, HTMLElement>>(new Map())
   const focusAfterValidation = useRef<string | null>(null)
   const [fieldErrors, setFieldErrors] = useState(new Map<string, string>())
@@ -409,6 +441,8 @@ export function DynamicBlueprintForm(props: {
       )
         return
       setSubmitError(null)
+      cancel()
+      announce("")
 
       const nextErrors = new Map<string, string>()
       const coercedPayload: Record<string, unknown> = Object.create(null)
@@ -433,9 +467,17 @@ export function DynamicBlueprintForm(props: {
       }
       setFieldErrors(nextErrors)
       if (nextErrors.size) {
-        const key = nextErrors.keys().next().value!
-        if (controlRefs.current.has(key)) focusAfterValidation.current = key
-        else setSubmitError(nextErrors.get(key)!)
+        // Property order can change during storage. Focus in layout order.
+        const key = parsedSchemaResult.sections
+          .flatMap((s) => s.fields)
+          .find((k) => nextErrors.has(k))
+        if (key === undefined) setSubmitError(nextErrors.values().next().value!)
+        else if (controlRefs.current.get(key) === document.activeElement) {
+          schedule(
+            schema.properties.get(key)?.title || humanizeFieldKey(key),
+            nextErrors.get(key)!,
+          )
+        } else focusAfterValidation.current = key
         return
       }
 
@@ -458,7 +500,9 @@ export function DynamicBlueprintForm(props: {
     setBranchSelectionByField(initialBundle.branchIndices)
     setFieldErrors(new Map())
     setSubmitError(null)
-  }, [props.blueprintKey, props.jsonSchema, props.prefilledValues])
+    cancel()
+    announce("")
+  }, [props.blueprintKey, props.jsonSchema, props.prefilledValues, cancel])
 
   if (!parsedSchemaResult.ok) {
     const keywordSuffix =
@@ -495,6 +539,7 @@ export function DynamicBlueprintForm(props: {
       else next.delete(key)
       return next
     })
+    return error
   }
 
   function checkCorrection(
@@ -503,7 +548,10 @@ export function DynamicBlueprintForm(props: {
     value: unknown,
     branch?: number,
   ) {
-    if (fieldErrors.has(key)) validateField(key, spec, value, branch)
+    if (!fieldErrors.has(key)) return
+    cancel()
+    announce("")
+    validateField(key, spec, value, branch)
   }
 
   return (
@@ -518,6 +566,7 @@ export function DynamicBlueprintForm(props: {
       }}
       {...stylex.props(styles.form)}
     >
+      <LiveStatusRegion message={notice} />
       {submitError ? (
         <InlineAlert
           tone="error"
@@ -632,16 +681,20 @@ export function DynamicBlueprintForm(props: {
                           }}
                           blur={() => {
                             field.handleBlur()
-                            validateField(fieldKey, spec, field.state.value)
+                            afterPress(() => {
+                              const error = validateField(
+                                fieldKey,
+                                spec,
+                                field.state.value,
+                              )
+                              if (error && !activeError)
+                                schedule(labelText, error)
+                            })
                           }}
                         />
                       </div>
                       {activeError ? (
-                        <p
-                          id={errorId}
-                          role="alert"
-                          {...stylex.props(styles.errorMsg)}
-                        >
+                        <p id={errorId} {...stylex.props(styles.errorMsg)}>
                           {activeError}
                         </p>
                       ) : null}

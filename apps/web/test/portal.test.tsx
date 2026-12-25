@@ -44,6 +44,7 @@ const chat = { sidUri: "sid:cfs:chat", displayName: "Chat" }
 async function portal(
   extra: Record<string, unknown> = {},
   required: string[] = [],
+  order: string[] = [],
 ) {
   const requests: CreateWorkItemRequest[] = []
   const data = {
@@ -74,6 +75,11 @@ async function portal(
             title: "Namespace",
             majorVersion: 1,
             kind: BlueprintKind.CATALOG_SPEC,
+            uiFormLayoutJson: order.length
+              ? JSON.stringify({
+                  sections: [{ title: "Reservation", fields: order }],
+                })
+              : "",
             jsonSchema: JSON.stringify({
               type: "object",
               required,
@@ -368,7 +374,9 @@ it("keeps integer digits and selected types when sending a catalog order", async
   )
   const id = input("Allocation ID")
   expect(id.hasAttribute("inputmode")).toBe(false)
-  expect(linkedDescriptions(id)).toEqual(["Use the whole number on your reservation."])
+  expect(linkedDescriptions(id)).toEqual([
+    "Use the whole number on your reservation.",
+  ])
   expect(input("Duration").getAttribute("inputmode")).toEqual("numeric")
   await act(async () => {
     setControlValue(id, "9223372036854775808")
@@ -387,7 +395,9 @@ it("keeps integer digits and selected types when sending a catalog order", async
   await waitFor(() => expect(id.getAttribute("aria-invalid")).toBe("false"))
   await press("Place order")
   await waitForText(host, "Reply lost")
-  expect(linkedDescriptions(id)).toEqual(["Use the whole number on your reservation."])
+  expect(linkedDescriptions(id)).toEqual([
+    "Use the whole number on your reservation.",
+  ])
   expect(requests).toHaveLength(1)
   const payload = requests[0]!.orderItems[0]!.serviceCharacteristicsJson
   expect(payload).toBe(requests[0]!.customFieldsJson)
@@ -396,4 +406,67 @@ it("keeps integer digits and selected types when sending a catalog order", async
   expect(payload).toContain('"notify":false')
   expect(payload).toContain('"codes":[0]')
   expect(payload).not.toContain("renew")
+})
+
+it("focuses the first visible issue and describes errors without competing alerts", async () => {
+  const { press, host, requests, input } = await portal(
+    {
+      team: { title: "Team name", type: "string" },
+      hours: { title: "Duration", minimum: 1, maximum: 8 },
+    },
+    ["team", "hours"],
+    ["hours", "team"],
+  )
+  const duration = input("Duration")
+  const form = duration.form!
+  expect(form.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0)
+  await press("Place order")
+  await waitFor(() =>
+    expect(duration.getAttribute("aria-invalid")).toBe("true"),
+  )
+  expect(document.activeElement).toBe(duration)
+  expect(form.querySelectorAll('[role="alert"]')).toHaveLength(0)
+  expect(form.querySelector('[aria-live="polite"]')?.textContent).toBe("")
+  await act(async () => {
+    setControlValue(duration, "4")
+    setControlValue(input("Team name"), "Support")
+  })
+  await press("Place order")
+  await waitForText(host, "Reply lost")
+  expect(requests).toHaveLength(1)
+  expect(JSON.parse(requests[0]!.customFieldsJson)).toEqual({
+    team: "Support",
+    hours: 4,
+  })
+})
+
+it("explains the effective bounds and alternatives on a tenant's order", async () => {
+  const { host, input, press, requests } = await portal(
+    {
+      cpu: {
+        title: "CPU quota",
+        type: "integer",
+        minimum: 2,
+        maximum: 32,
+        anyOf: [{ maximum: 2 }, { minimum: 6 }],
+      },
+    },
+    ["cpu"],
+  )
+  const quota = input("CPU quota")
+  const hint = "Choose a whole number from 2 to 32."
+  expect(linkedDescriptions(quota)).toEqual([hint])
+  await act(async () => setControlValue(quota, "3"))
+  await press("Place order")
+  await waitFor(() => expect(quota.getAttribute("aria-invalid")).toBe("true"))
+  expect(linkedDescriptions(quota)).toEqual([
+    hint,
+    "CPU quota must be at most 2 or at least 6",
+  ])
+  expect(requests).toEqual([])
+  await act(async () => setControlValue(quota, "6"))
+  expect(linkedDescriptions(quota)).toEqual([hint])
+  await press("Place order")
+  await waitForText(host, "Reply lost")
+  expect(requests).toHaveLength(1)
 })

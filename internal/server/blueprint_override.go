@@ -59,7 +59,7 @@ func validateOverrideBase(versions []*v1.Blueprint, ov *v1.TenantBlueprintOverri
 	if ov.AutonomyCap > bp.MaxAutonomyTier {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("the override cannot raise the blueprint's maximum autonomy"))
 	}
-	if _, err := blueprint.MergeLayer2Schema(bp.JsonSchema, ov.SchemaSubtypePatchJson); err != nil {
+	if _, err := blueprint.MergeLayer2SchemaJSON(bp.JsonSchema, ov.SchemaSubtypePatchJson); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	return nil

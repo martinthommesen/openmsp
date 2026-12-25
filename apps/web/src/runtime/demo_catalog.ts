@@ -1,7 +1,7 @@
 import type { DemoCommand } from "./demo_commands"
 import {
   starterBlueprints,
-  conjoinNormalizedProperties,
+  mergeBlueprintOverride,
   parseAndNormalizeBlueprintSchema,
 } from "@openmsp/blueprint-sdk"
 import {
@@ -39,44 +39,7 @@ function blueprintContent(bp: Blueprint) {
 }
 
 function demoPreview(bp: Blueprint, ov: TenantBlueprintOverride): Blueprint {
-  const schema = parseAndNormalizeBlueprintSchema(bp.jsonSchema)
-  const raw = JSON.parse(ov.schemaSubtypePatchJson || "{}")
-  if (!raw || Array.isArray(raw) || typeof raw !== "object")
-    throw new ConnectError("Expected a JSON object", Code.InvalidArgument)
-  const patch = parseAndNormalizeBlueprintSchema(
-    [
-      "properties",
-      "required",
-      "type",
-      "additionalProperties",
-      "$defs",
-      "definitions",
-      "$ref",
-    ].some((key) => Object.hasOwn(raw, key))
-      ? raw
-      : { properties: raw },
-  )
-  if (!schema.additionalProperties && raw.additionalProperties === true)
-    throw new ConnectError(
-      "Additional properties are disabled for this blueprint",
-      Code.InvalidArgument,
-    )
-  const properties = new Map(schema.properties)
-  for (const [name, field] of patch.properties) {
-    const prior = properties.get(name)
-    properties.set(
-      name,
-      prior ? conjoinNormalizedProperties(name, prior, field) : field,
-    )
-  }
-  const jsonSchema = JSON.stringify({
-    type: "object",
-    properties: Object.fromEntries(properties),
-    required: Array.from(new Set([...schema.required, ...patch.required])),
-    additionalProperties:
-      schema.additionalProperties && patch.additionalProperties,
-  })
-  parseAndNormalizeBlueprintSchema(jsonSchema)
+  const jsonSchema = mergeBlueprintOverride(bp.jsonSchema, ov.schemaSubtypePatchJson)
   const base = ruleValues(bp.celRules)
   const extra = ruleValues(ov.celGuardExtensions)
   const combine = (a: string, b: string) =>

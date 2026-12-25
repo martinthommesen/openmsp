@@ -8,6 +8,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/serviceorder"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
@@ -30,8 +31,13 @@ func TestPostgresOrderOperations(t *testing.T) {
 
 func orderFixture(t *testing.T, st *State, sess postgres.SessionContext, workflow, connectorType, cfg string) (*v1.Blueprint, *v1.ConnectorBinding) {
 	t.Helper()
+	return orderFixtureWithSchema(t, st, sess, workflow, connectorType, cfg, `{"type":"object"}`)
+}
+
+func orderFixtureWithSchema(t *testing.T, st *State, sess postgres.SessionContext, workflow, connectorType, cfg, schema string) (*v1.Blueprint, *v1.ConnectorBinding) {
+	t.Helper()
 	tenant := sess.WriteTenantID
-	bp := &v1.Blueprint{Id: id.NewV7(), ProviderId: sess.ProviderID, Key: "service.testing", Title: "Test service", MajorVersion: 1, Kind: v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC, Status: v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED, JsonSchema: `{"type":"object"}`, FulfillmentWorkflowName: workflow}
+	bp := &v1.Blueprint{Id: id.NewV7(), ProviderId: sess.ProviderID, Key: "service.testing", Title: "Test service", MajorVersion: 1, Kind: v1.BlueprintKind_BLUEPRINT_KIND_CATALOG_SPEC, Status: v1.BlueprintStatus_BLUEPRINT_STATUS_PUBLISHED, JsonSchema: schema, FulfillmentWorkflowName: workflow}
 	binding := &v1.ConnectorBinding{Id: id.NewV7(), TenantId: tenant, Name: "Orders", ConnectorType: connectorType, ExecutionPlane: "CONTROL_PLANE", ConfigPayloadJson: cfg, SecretRefUri: "openbao://tenants/" + tenant + "/orders", Version: 1, Enabled: true}
 	if err := validateConnectorBindingConfig(tenant, binding); err != nil {
 		t.Fatal(err)
@@ -281,8 +287,9 @@ func TestPostgresRequesterOrder(t *testing.T) {
 	tenant := sess.WriteTenantID
 	ctx := t.Context()
 	_, jwt := bearerOption(t, st, id.NewV7(), "client_requester", tenant)
-	bp, cb := orderFixture(t, st, sess, "provisionWebhookWorkflow", "catalog.webhook", `{"endpoint_url":"https://example.test/orders","catalog_keys":["service.testing"]}`)
-	_, err := st.PGStore.UpsertTenantBlueprintOverride(ctx, sess, &v1.TenantBlueprintOverride{TenantId: tenant, ProviderId: sess.ProviderID, BlueprintKey: bp.Key, CompatibleMajorVersion: 1, Enabled: true, SchemaSubtypePatchJson: `{"properties":{"size":{"type":"integer","minimum":2}}}`})
+	bp, cb := orderFixtureWithSchema(t, st, sess, "provisionWebhookWorkflow", "catalog.webhook", `{"endpoint_url":"https://example.test/orders","catalog_keys":["service.testing"]}`,
+		`{"type":"object","properties":{"size":{"type":"integer","anyOf":[{"maximum":8},{"minimum":32}]}}}`)
+	_, err := st.PGStore.UpsertTenantBlueprintOverride(ctx, sess, &v1.TenantBlueprintOverride{TenantId: tenant, ProviderId: sess.ProviderID, BlueprintKey: bp.Key, CompatibleMajorVersion: 1, Enabled: true, SchemaSubtypePatchJson: `{"properties":{"size":{"minimum":2,"anyOf":[{"maximum":2},{"minimum":6}]},"allocation":{"type":"integer"}}}`})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,11 +300,21 @@ func TestPostgresRequesterOrder(t *testing.T) {
 	if len(catalog.Msg.EffectiveCatalogSpecs) != 1 || catalog.Msg.EffectiveCatalogSpecs[0].OrderUnavailableReason != "" || !strings.Contains(catalog.Msg.EffectiveCatalogSpecs[0].JsonSchema, "minimum") || strings.Contains(catalog.Msg.String(), cb.Id) {
 		t.Fatalf("wrong client catalog: %v", catalog)
 	}
-	input := &v1.CreateWorkItemRequest{TenantId: tenant, IdempotencyKey: "place", Title: "New order", Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, OrderItems: []*v1.ServiceOrderItem{{BlueprintId: bp.Id, OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD, ServiceCharacteristicsJson: `{"size":1}`}}}
-	if _, err := cp.CreateWorkItem(ctx, v101AuthReq(input, jwt)); connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Fatalf("order ignored effective schema: %v", err)
+	input := &v1.CreateWorkItemRequest{TenantId: tenant, IdempotencyKey: "place", Title: "New order", Kind: v1.WorkItemKind_WORK_ITEM_KIND_SERVICE_ORDER, OrderItems: []*v1.ServiceOrderItem{{BlueprintId: bp.Id, OrderAction: v1.OrderItemAction_ORDER_ITEM_ACTION_ADD}}}
+	preview := catalog.Msg.EffectiveCatalogSpecs[0].JsonSchema
+	for _, payload := range []string{`{"size":1}`, `{"size":3}`, `{"size":10}`} {
+		if _, err := blueprint.ValidatePayloadAgainstBlueprint(preview, "", payload); err == nil {
+			t.Errorf("preview accepted %s", payload)
+		}
+		input.OrderItems[0].ServiceCharacteristicsJson = payload
+		if _, err := cp.CreateWorkItem(ctx, v101AuthReq(input, jwt)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("order disregarded effective schema for %s: %v", payload, err)
+		}
 	}
-	input.OrderItems[0].ServiceCharacteristicsJson = `{"size":2}`
+	input.OrderItems[0].ServiceCharacteristicsJson = `{"size":2,"allocation":9007199254740993}`
+	if _, err := blueprint.ValidatePayloadAgainstBlueprint(preview, "", input.OrderItems[0].ServiceCharacteristicsJson); err != nil {
+		t.Fatal(err)
+	}
 	result, err := cp.CreateWorkItem(ctx, v101AuthReq(input, jwt))
 	if err != nil {
 		t.Fatal(err)
@@ -313,6 +330,10 @@ func TestPostgresRequesterOrder(t *testing.T) {
 	row, err := cp.GetWorkItem(ctx, v101AuthReq(&v1.GetWorkItemRequest{TenantId: tenant, IdOrDisplayKey: wi.Id}, jwt))
 	if err != nil || len(row.Msg.WorkItem.OrderItems) != 1 || row.Msg.WorkItem.OrderItems[0].ItemState != "ACKNOWLEDGED" {
 		t.Fatalf("requester reload: %v %v", row, err)
+	}
+	stored, err := blueprint.DecodeNormalizedFields(row.Msg.WorkItem.OrderItems[0].ServiceCharacteristicsJson)
+	if err != nil || stored["allocation"] != int64(9007199254740993) {
+		t.Fatalf("stored characteristics %v: %v", stored, err)
 	}
 	if _, err := cp.AdvanceServiceOrderOperation(ctx, v101AuthReq(&v1.AdvanceServiceOrderOperationRequest{TenantId: tenant}, jwt)); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("requester read private operation: %v", err)

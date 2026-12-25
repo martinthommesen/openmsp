@@ -1,6 +1,6 @@
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
-import { useId, useRef, useLayoutEffect, useState } from "react"
+import { useCallback, useId, useRef, useLayoutEffect, useState } from "react"
 import { ui } from "./workspace.styles"
 
 const styles = stylex.create({
@@ -30,6 +30,50 @@ type Props = {
   problem?: string | undefined
 }
 
+// Let assistive technology finish reading the control that just received
+// focus. Cancel a pending message when it is corrected or submission moves focus.
+export function useFieldFeedback(announce: (message: string) => void) {
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const pending = useRef<AbortController | null>(null)
+  const cancel = useCallback(() => {
+    clearTimeout(timer.current)
+    pending.current?.abort()
+    pending.current = null
+  }, [])
+  // A pointer press blurs the previous field before click. Inserting an
+  // error in between can move the intended target out from under the pointer.
+  const afterPress = (show: () => void) => {
+    if (!document.documentElement.matches(":active")) return show()
+    cancel()
+    const press = new AbortController()
+    pending.current = press
+    const release = () => {
+      press.abort()
+      requestAnimationFrame(() => {
+        if (pending.current !== press) return
+        pending.current = null
+        show()
+      })
+    }
+    const options = { signal: press.signal, capture: true }
+    window.addEventListener("pointerup", release, options)
+    window.addEventListener("pointercancel", release, options)
+    window.addEventListener("mouseup", release, options)
+    window.addEventListener("blur", release, { signal: press.signal })
+  }
+  useLayoutEffect(() => cancel, [cancel])
+  const schedule = useCallback(
+    (label: string, message: string) => {
+      cancel()
+      announce("")
+      const text = message.includes(label) ? message : label + ". " + message
+      timer.current = setTimeout(() => announce(text), 500)
+    },
+    [announce, cancel],
+  )
+  return { schedule, cancel, afterPress }
+}
+
 export function ValidatedField({
   label,
   name,
@@ -45,9 +89,7 @@ export function ValidatedField({
 }: Props) {
   const id = useId()
   const field = useRef<Field | null>(null)
-  const announcement = useRef<ReturnType<typeof setTimeout> | undefined>(
-    undefined,
-  )
+  const { schedule, cancel, afterPress } = useFieldFeedback(announce)
   const [shown, setShown] = useState(false)
   const error =
     (!optional && !value.trim() ? label + " is required." : problem) ?? ""
@@ -61,8 +103,8 @@ export function ValidatedField({
     el.setCustomValidity(error)
     if (!error) setShown(false)
     else if (el.matches(":user-invalid")) setShown(true)
-    return () => clearTimeout(announcement.current)
-  }, [value, error])
+    return cancel
+  }, [value, error, cancel])
 
   const control = {
     id,
@@ -82,14 +124,15 @@ export function ValidatedField({
       [hint && hintId, invalid && errorId].filter(Boolean).join(" ") ||
       undefined,
     onInvalid: () => {
-      clearTimeout(announcement.current)
+      cancel()
       setShown(true)
     },
     onBlur: () => {
       if (error && field.current?.matches(":user-invalid")) {
-        setShown(true)
-        clearTimeout(announcement.current)
-        announcement.current = setTimeout(() => announce(error), 500)
+        afterPress(() => {
+          setShown(true)
+          schedule(label, error)
+        })
       }
     },
     onChange: (event: React.ChangeEvent<Field>) => onChange(event.target.value),

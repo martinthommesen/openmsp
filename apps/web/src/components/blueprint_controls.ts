@@ -1,4 +1,5 @@
 import {
+  blueprintValueType,
   coerceBlueprintFieldValue,
   validateBlueprintPropertyValue,
   type NormalizedBlueprintPropertySpec as BlueprintPropertySpec,
@@ -90,22 +91,11 @@ export const getUnionBranches = (
 const resolveBranchScalarType = (
   br: BlueprintPropertySpec,
 ): "string" | "integer" | "number" | "boolean" | "array" => {
-  if (br.type) return br.type
+  const type = blueprintValueType(br)
+  if (type) return type
   if (typeof br.const === "boolean") return "boolean"
-  if (typeof br.const === "number") {
+  if (typeof br.const === "number")
     return Number.isInteger(br.const) ? "integer" : "number"
-  }
-  if (
-    br.minimum !== undefined ||
-    br.maximum !== undefined ||
-    br.exclusiveMinimum !== undefined ||
-    br.exclusiveMaximum !== undefined
-  ) {
-    return "number"
-  }
-  if (br.items || br.minItems !== undefined || br.maxItems !== undefined) {
-    return "array"
-  }
   return "string"
 }
 
@@ -139,15 +129,16 @@ export const inferEffectiveControlSpec = (
       0,
       Math.min(branches.length - 1, selectedBranchIdx ?? 0),
     )
-    return branches[idx]!
+    const selected = branches[idx]!
+    return selected.type
+      ? selected
+      : { ...selected, type: resolveBranchScalarType(selected) }
   }
-  if (!spec.type && branches.length > 0 && !scalarChoices(spec)) {
-    return {
-      ...spec,
-      type: resolveBranchScalarType(branches[0]!),
-    }
-  }
-  return spec
+  if (spec.type || scalarChoices(spec)) return spec
+  const type =
+    blueprintValueType(spec) ??
+    (branches[0] && resolveBranchScalarType(branches[0]))
+  return type ? { ...spec, type } : spec
 }
 
 const isOptionalEmptyRawValue = (

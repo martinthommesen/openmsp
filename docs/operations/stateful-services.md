@@ -158,6 +158,17 @@ The namespace starter routes production orders to `platform-k8s` and other envir
 
 ## Blueprint publication and ticket recovery
 
+### Check existing schema rules before upgrading
+
+The API, SDK, web client and workers must agree on [field types and how to combine constraints](../architecture/02-extensibility-and-connectors.md#blueprint-field-contract). Pause publication, override changes, ticket edits and order intake. Drain pending sends and reconcile receipts as described in [service orders](service-orders.md#upgrading-an-existing-installation). Back up the catalog and rule snapshots. This check is separate from the numbered database migrations.
+
+1. Review `tenant_blueprint_overrides.schema_subtype_patch`, including disabled overrides. Convert a bare property map such as `{"size":{"minimum":2}}` to `{"properties":{"size":{"minimum":2}}}`. Copy referenced scalar definitions into the patch’s own `$defs` if they currently live only in the base. Use the override API for updates and keep its version checks.
+2. Test the base and patch together. Check for wider limits, impossible ranges, references to absent fields, unsupported formats and an expanded schema over 64 KiB. A patch can make an offering unavailable after a new publication. Publish a replacement for an incompatible immutable revision. Verify a valid and an invalid sample in the selected tenant’s preview.
+3. Check `override_patch_json` inside `work_items.pinned_effective_schema` and `service_order_items.pinned_effective_schema` for the same representation changes. This member is a JSON string. Use the original pinned schema and override revision, including the original definitions. Preserve the IDs and versions. Verify that representative historical values still pass before committing any conversion. If the rules would change an accepted value, leave the record intact and reconcile it with the owner before resuming edits or fulfillment.
+4. Check field descriptions for fixed limits, including the CPU and duration hints in existing starter revisions. The portal displays the current numeric bounds. Publish a new revision with descriptions that explain the field without restating those bounds. Bootstrapping preserves existing revisions.
+
+### Restore publication and ticket snapshots
+
 Publish edits under a new major or minor version. A published revision keeps its original content. It can be retired, and operators can change who manages it. Tickets and service order lines keep the rules used to validate them at creation, including the tenant override.
 
 Before migration 035, stop catalog and ticket writers and back up the database. Deploy updated CLI, SDK and web clients together with the control plane. [Override writes](../architecture/02-extensibility-and-connectors.md#override-writes) now check the original ID and version. GitOps release commands identify the exact set of protected revisions.

@@ -16,14 +16,35 @@ A tenant administrator can apply a schema patch, typed CEL expressions and an au
 
 Publish one object schema. A schema and each characteristics document have a separate limit of 65,536 UTF-8 bytes. Use the exact keyword names and JSON types in [the shared contract cases](../../internal/blueprint/testdata/schema.json). The kernel and `@openmsp/blueprint-sdk` test these cases against the same expected outcomes.
 
+- Use `properties` for fields and `required` for mandatory names. A reference resolves inside the same document. Both a reference and its sibling constraints apply. On individual fields, `anyOf` requires at least one match, `oneOf` requires exactly one and `allOf` requires every entry to match. Root-level `allOf` is unsupported.
 - Fields can be strings, booleans, integers, numbers or arrays. Omit optional fields that have no value. Explicit `null` is invalid for a declared field. `required` contains distinct nonempty field names.
 - `const` and nonempty `enum` lists use string, numeric or boolean literals. `1`, `"1"` and `true` are distinct. `uniqueItems` compares objects by member value regardless of key order. String lengths count Unicode code points.
-- Use `email` for a bare ASCII address with a dotted domain, `date` for a calendar date in `YYYY-MM-DD` form and `https-url` for an HTTPS address with a host. Use a pattern supported in both Go and JavaScript. Each pattern is limited to 512 UTF-8 bytes.
+- Use `email` for a bare ASCII address with a dotted domain, `date` for a calendar date in `YYYY-MM-DD` form and `https-url` for an HTTPS address with a host. Use a pattern supported in both Go and JavaScript. Each pattern is limited to 512 UTF-8 bytes. The supported formats are `date`, `email`, `uuid`, `uri`, `url` and `https-url`. Use integer bounds for integer fields.
 - Numeric constraints, literals, defaults and examples must be finite. Schema integers must lie between `-9007199254740991` and `9007199254740991`. Submitted integers can span `-9223372036854775808` through `9223372036854775807`. Fractional values use double precision. An overflow or a nonzero fraction that would silently become an integer is rejected.
 
 Parse received characteristics with `parseBlueprintPayload` and send them with `stringifyBlueprintPayload`. The SDK uses `bigint` outside the safe JavaScript integer range. Give it the original JSON or a `bigint`. Converting an ID to `Number` first can permanently lose digits. The runtime needs JSON parse source text and `JSON.rawJSON` to round-trip large integers. The SDK fails when it cannot read or emit those integers exactly.
 
 ### Override writes
+
+Keep numeric limits in the schema. The web form displays the effective bounds after applying tenant rules. In the TypeScript SDK, give a field a description that explains what the value controls. Otherwise Effect may generate a description from a provider limit that no longer applies to a tenant.
+
+Write a schema object even when changing just one field. A patch has its own local `$defs`. It can require a field from the base or introduce and require a new one. Explicitly looser bounds, an incompatible type or format and choices outside the base field’s range are errors. Independent groups of choices stay independent, including on array items. The standalone effective schema must still fit in 64 KiB after resolving references.
+
+For an integer `size` that the provider allows from 1 to 64, this tenant accepts 2 and every size from 6 to 64.
+
+```json
+{
+  "properties": {
+    "size": {
+      "minimum": 2,
+      "anyOf": [{ "maximum": 2 }, { "minimum": 6 }]
+    }
+  },
+  "required": ["size"]
+}
+```
+
+Use `mergeBlueprintOverride(baseJson, patchJson)` in the SDK to preview the effective schema. Check saved rules and [existing orders](../operations/stateful-services.md#blueprint-publication-and-ticket-recovery) before changing a tenant’s offering.
 
 - Call `ApplyTenantBlueprintOverride` without either expectation to create a record. A duplicate create fails with `Aborted`.
 - For updates and `DeleteTenantBlueprintOverride`, send `expected_override_id` and `expected_override_version` from the same read. Each save increments the version. Recreating a removed override allocates a different ID.

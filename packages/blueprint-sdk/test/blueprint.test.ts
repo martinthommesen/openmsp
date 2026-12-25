@@ -18,6 +18,7 @@ import {
   K8sNamespaceCharacteristics,
   k8sNamespaceBlueprint,
   starterBlueprints,
+  mergeBlueprintOverride,
   parseAndNormalizeBlueprintSchema,
   parseBlueprintPayload,
   stringifyBlueprintPayload,
@@ -363,13 +364,17 @@ describe("@openmsp/blueprint-sdk", () => {
   })
 
   it.each(cases)("matches the Go schema contract for $id", (fixture) => {
-    if (fixture.expectSchemaError) {
-      expect(() => parseAndNormalizeBlueprintSchema(fixture.schema)).toThrow(
-        BlueprintSchemaUnsupportedError,
+    const read = () =>
+      parseAndNormalizeBlueprintSchema(
+        fixture.override
+          ? mergeBlueprintOverride(JSON.stringify(fixture.schema), JSON.stringify(fixture.override))
+          : fixture.schema,
       )
+    if (fixture.expectSchemaError) {
+      expect(read).toThrow(BlueprintSchemaUnsupportedError)
       return
     }
-    const schema = parseAndNormalizeBlueprintSchema(fixture.schema)
+    const schema = read()
     for (const value of fixture.validPayloads) {
       expect(validateBlueprintPayload(schema, value)).toEqual({ ok: true, normalized: value })
     }
@@ -503,5 +508,55 @@ describe("Blueprint JSON numbers", () => {
     expect(validateBlueprintPayload({}, { notes }).ok).toBe(false)
     for (const input of [{ description: notes }, JSON.stringify({ description: notes })])
       expect(() => parseAndNormalizeBlueprintSchema(input)).toThrow(/bytes/)
+  })
+})
+
+describe("Effective catalog entries", () => {
+  it("keeps an expanded schema within the byte limit without padding every property", () => {
+    const properties = Object.fromEntries(
+      Array.from({ length: 1000 }, (_, i) => ["field" + i, { type: "string", minLength: 1 }]),
+    )
+    const json = mergeBlueprintOverride(JSON.stringify({ properties }), '{"required":["field0"]}')
+    expect(JSON.parse(json).properties.field0).toEqual({ type: "string", minLength: 1 })
+  })
+  it("checks the expanded size after resolving definitions", () => {
+    const ref = { $ref: "#/$defs/plan" }
+    const base = JSON.stringify({
+      $defs: { plan: { type: "string", description: "p".repeat(33000) } },
+      properties: { a: ref, b: ref },
+    })
+    expect(() => parseAndNormalizeBlueprintSchema(base)).not.toThrow()
+    expect(() => mergeBlueprintOverride(base, '{"required":["a"]}')).toThrow(/bytes/)
+  })
+  it("checks a tenant constraint against its named property and its array items", () => {
+    const base = Effect.runSync(compileBlueprintManifest(k8sNamespaceBlueprint))
+    const target = {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      blueprintKey: base.key,
+      compatibleMajorVersion: base.majorVersion,
+    }
+    for (const constraint of [{ const: 70 }, { anyOf: [{ type: "string" }] }, { minLength: 1 }]) {
+      expect(() =>
+        Effect.runSync(
+          compileTenantOverridePatchJson(base, {
+            ...target,
+            propertyConstraints: { cpu_quota_cores: constraint },
+          }),
+        ),
+      ).toThrow()
+    }
+    const mixed = JSON.stringify({
+      properties: { ids: { type: "array", items: { enum: [1, "1", false] } } },
+    })
+    const manifest = { ...base, jsonSchema: mixed, jsonSchemaObj: JSON.parse(mixed) }
+    const compile = (choices: unknown[]) =>
+      Effect.runSync(
+        compileTenantOverridePatchJson(manifest, {
+          ...target,
+          propertyConstraints: { ids: { items: { enum: choices } } },
+        }),
+      )
+    expect(() => compile([1, true])).toThrow()
+    expect(JSON.parse(compile([1, "1"])).properties.ids.items.enum).toEqual([1, "1"])
   })
 })

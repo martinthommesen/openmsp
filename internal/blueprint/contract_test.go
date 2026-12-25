@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -16,7 +17,7 @@ func TestSchemaContract(t *testing.T) {
 	}
 	var cases []struct {
 		ID                             string
-		Schema                         json.RawMessage
+		Schema, Override               json.RawMessage
 		ExpectSchemaError              bool
 		ValidPayloads, InvalidPayloads []json.RawMessage
 	}
@@ -25,25 +26,41 @@ func TestSchemaContract(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.ID, func(t *testing.T) {
-			schema := string(c.Schema)
-			if _, err := ParseAndValidateSchemaSpec(schema); (err != nil) != c.ExpectSchemaError {
+			schema, patch := string(c.Schema), string(c.Override)
+			if _, err := MergeLayer2Schema(schema, patch); (err != nil) != c.ExpectSchemaError {
 				t.Fatalf("schema error=%v, expected error=%v", err, c.ExpectSchemaError)
 			}
-			for _, payload := range c.ValidPayloads {
-				got, err := ValidatePayloadAgainstBlueprint(schema, "", string(payload))
-				if err != nil {
-					t.Errorf("payload %s: %v", payload, err)
-					continue
+			if c.ExpectSchemaError {
+				return
+			}
+			check := func(t *testing.T, base, override string) {
+				t.Helper()
+				for _, payload := range c.ValidPayloads {
+					got, err := ValidatePayloadAgainstBlueprint(base, override, string(payload))
+					if err != nil {
+						t.Errorf("payload %s: %v", payload, err)
+						continue
+					}
+					want, err := DecodeNormalizedFields(string(payload))
+					if err != nil || !reflect.DeepEqual(got, want) {
+						t.Errorf("payload %s became %v, expected %v (%v)", payload, got, want, err)
+					}
 				}
-				want, err := DecodeNormalizedFields(string(payload))
-				if err != nil || !reflect.DeepEqual(got, want) {
-					t.Errorf("payload %s became %v, expected %v (%v)", payload, got, want, err)
+				for _, payload := range c.InvalidPayloads {
+					if _, err := ValidatePayloadAgainstBlueprint(base, override, string(payload)); err == nil {
+						t.Errorf("accepted %s", payload)
+					}
 				}
 			}
-			for _, payload := range c.InvalidPayloads {
-				if _, err := ValidatePayloadAgainstBlueprint(schema, "", string(payload)); err == nil {
-					t.Errorf("accepted %s", payload)
-				}
+			check(t, schema, patch)
+			if patch != "" {
+				t.Run("effective-catalog", func(t *testing.T) {
+					preview, err := MergeLayer2SchemaJSON(schema, patch)
+					if err != nil {
+						t.Fatal(err)
+					}
+					check(t, preview, "")
+				})
 			}
 		})
 	}
@@ -64,4 +81,25 @@ func TestBlueprintNumericPrecision(t *testing.T) {
 			t.Errorf("normalized %s", v)
 		}
 	}
+}
+
+func TestEffectiveSchemaLimits(t *testing.T) {
+	t.Run("integer constraints written as decimals", func(t *testing.T) {
+		const base = `{"properties":{"label":{"type":"string","minLength":1.0,"maxLength":4e0}}}`
+		if _, err := ValidatePayloadAgainstBlueprint(base, "", `{"label":"name"}`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ValidatePayloadAgainstBlueprint(base, "", `{"label":"names"}`); err == nil {
+			t.Fatal("allowed five characters")
+		}
+	})
+	t.Run("expanded local definitions", func(t *testing.T) {
+		base := `{"$defs":{"plan":{"type":"string","description":"` + strings.Repeat("p", 33000) + `"}},"properties":{"a":{"$ref":"#/$defs/plan"},"b":{"$ref":"#/$defs/plan"}}}`
+		if _, err := ParseAndValidateSchemaSpec(base); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := MergeLayer2SchemaJSON(base, `{"required":["a"]}`); err == nil || !strings.Contains(err.Error(), "bytes") {
+			t.Fatalf("oversized effective offering: %v", err)
+		}
+	})
 }

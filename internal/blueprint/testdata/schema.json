@@ -1143,5 +1143,957 @@
         ]
       }
     ]
+  },
+  {
+    "id": "reference-and-sibling-survive-preview",
+    "schema": {
+      "$defs": {
+        "Prefix": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^a"
+            },
+            {
+              "type": "string",
+              "pattern": "^b"
+            }
+          ]
+        }
+      },
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/Prefix",
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "1$"
+            },
+            {
+              "type": "string",
+              "pattern": "2$"
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "a1"
+      },
+      {
+        "code": "b2"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": "c1"
+      },
+      {
+        "code": "a3"
+      },
+      {}
+    ],
+    "override": {
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "id": "tenant-pattern-alternatives",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "a1"
+      },
+      {
+        "code": "b2"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": "c2"
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^a"
+            },
+            {
+              "type": "string",
+              "pattern": "^b"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "tenant-exactly-one-branch",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "a1"
+      },
+      {
+        "code": "cb"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": "ab"
+      },
+      {
+        "code": "cc"
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^a"
+            },
+            {
+              "type": "string",
+              "pattern": "b$"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "two-groups-in-array",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^a"
+              },
+              {
+                "type": "string",
+                "pattern": "^b"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": [
+          "a1",
+          "b2"
+        ]
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": [
+          "c1"
+        ]
+      },
+      {
+        "code": [
+          "a3"
+        ]
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "1$"
+              },
+              {
+                "type": "string",
+                "pattern": "2$"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "id": "independent-one-of-groups",
+    "schema": {
+      "properties": {
+        "code": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^a"
+            },
+            {
+              "type": "string",
+              "pattern": "^aa"
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "az"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": "aaz"
+      },
+      {
+        "code": "azz"
+      },
+      {
+        "code": "bbz"
+      },
+      {
+        "code": "aba"
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "z$"
+            },
+            {
+              "type": "string",
+              "pattern": "zz$"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "id": "tenant-label-on-mixed-choices",
+    "schema": {
+      "properties": {
+        "code": {
+          "enum": [
+            1,
+            "1",
+            true
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": 1
+      },
+      {
+        "code": "1"
+      },
+      {
+        "code": true
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": false
+      },
+      {
+        "code": "x"
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "title": "Mode"
+        }
+      }
+    }
+  },
+  {
+    "id": "type-narrowing-on-mixed-choices",
+    "schema": {
+      "properties": {
+        "code": {
+          "enum": [
+            1,
+            "1",
+            false
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "1"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": 1
+      },
+      {
+        "code": false
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "id": "tenant-scalar-filters-union",
+    "schema": {
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^a"
+            },
+            {
+              "type": "string",
+              "pattern": "^b"
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "a1"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": "a2"
+      },
+      {
+        "code": "b1"
+      },
+      {
+        "code": "c1"
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "const": "a1"
+        }
+      }
+    }
+  },
+  {
+    "id": "property-all-of",
+    "schema": {
+      "properties": {
+        "code": {
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^a"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^b"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "1$"
+                },
+                {
+                  "type": "string",
+                  "pattern": "2$"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": "a1"
+      },
+      {
+        "code": "b2"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": "a3"
+      },
+      {
+        "code": "c1"
+      }
+    ]
+  },
+  {
+    "id": "bounds-and-alternatives",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer",
+          "allOf": [
+            {
+              "minimum": 1
+            },
+            {
+              "maximum": 4
+            },
+            {
+              "anyOf": [
+                {
+                  "const": 2
+                },
+                {
+                  "const": 4
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": 2
+      },
+      {
+        "code": 4
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": 0
+      },
+      {
+        "code": 1
+      },
+      {
+        "code": 3
+      },
+      {
+        "code": 5
+      }
+    ]
+  },
+  {
+    "id": "narrow-through-patch-definition",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": 2
+      },
+      {
+        "code": 3
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": 1
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "minimum": 2
+        }
+      }
+    }
+  },
+  {
+    "id": "tenant-local-definition",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "number"
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "code": 2
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": 1
+      },
+      {
+        "code": 2.5
+      }
+    ],
+    "override": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/Plan"
+        }
+      },
+      "$defs": {
+        "Plan": {
+          "type": "integer",
+          "minimum": 2
+        }
+      }
+    }
+  },
+  {
+    "id": "required-base-and-new-fields",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "validPayloads": [
+      {
+        "code": 1,
+        "billing": "AB"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "code": 1
+      },
+      {
+        "billing": "AB"
+      },
+      {
+        "code": 1,
+        "billing": "AB",
+        "x": 0
+      }
+    ],
+    "override": {
+      "properties": {
+        "billing": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "billing"
+      ]
+    }
+  },
+  {
+    "id": "wider-mixed-choices",
+    "schema": {
+      "properties": {
+        "code": {
+          "enum": [
+            1,
+            "1"
+          ]
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "enum": [
+            1,
+            false
+          ]
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "wider-array-item",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "items": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "wider-format",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string",
+          "format": "https-url"
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "format": "url"
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "unmatched-tenant-constant",
+    "schema": {
+      "properties": {
+        "code": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^a"
+            },
+            {
+              "type": "string",
+              "pattern": "^b"
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "const": "c1"
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "wider-minimum",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "number",
+          "exclusiveMinimum": 2
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "minimum": 2
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "wider-maximum",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer",
+          "maximum": 2
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "maximum": 3
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "fractional-bound-on-whole-numbers",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "minimum": 1.5
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "inconsistent-keywords",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "maximum": 1
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "empty-all-of",
+    "schema": {
+      "properties": {
+        "code": {
+          "allOf": []
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "expectSchemaError": true
+  },
+  {
+    "id": "conflicting-all-of",
+    "schema": {
+      "properties": {
+        "code": {
+          "allOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "expectSchemaError": true
+  },
+  {
+    "id": "conflicting-type-and-branch",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "oneOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "wider-array-count",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "array",
+          "maxItems": 3
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "maxItems": 5
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "conflicting-ranges",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string",
+          "maxLength": 2
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "minLength": 3
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "impossible-integer-range",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "properties": {
+        "code": {
+          "exclusiveMinimum": 1,
+          "exclusiveMaximum": 2
+        }
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "bare-override-map",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "string"
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "code": {
+        "minLength": 3
+      }
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "unknown-required-in-override",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        }
+      }
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "required": [
+        "cod"
+      ]
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "closed-field-set",
+    "schema": {
+      "properties": {
+        "code": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "override": {
+      "additionalProperties": true
+    },
+    "expectSchemaError": true
+  },
+  {
+    "id": "unsupported-root-conjunction",
+    "schema": {
+      "allOf": [
+        {
+          "properties": {
+            "code": {
+              "type": "integer"
+            }
+          }
+        }
+      ]
+    },
+    "validPayloads": [],
+    "invalidPayloads": [],
+    "expectSchemaError": true
   }
 ]

@@ -30,6 +30,7 @@ export interface JsonSchemaPropertySpec {
   readonly examples?: ReadonlyArray<unknown>
   readonly const?: unknown
   readonly enum?: ReadonlyArray<unknown>
+  readonly allOf?: ReadonlyArray<JsonSchemaPropertySpec>
   readonly anyOf?: ReadonlyArray<JsonSchemaPropertySpec>
   readonly oneOf?: ReadonlyArray<JsonSchemaPropertySpec>
   readonly minLength?: number
@@ -47,36 +48,21 @@ export interface JsonSchemaPropertySpec {
   readonly items?: JsonSchemaPropertySpec
 }
 
-export interface NormalizedBlueprintPropertySpec {
+type UnionGroup = Pick<NormalizedBlueprintPropertySpec, "anyOf" | "oneOf">
+
+export interface NormalizedBlueprintPropertySpec extends JsonSchemaPropertySpec {
   readonly type?: BlueprintScalarType
-  readonly title?: string
-  readonly description?: string
-  readonly default?: unknown
-  readonly examples?: ReadonlyArray<unknown>
-  readonly const?: unknown
-  readonly enum?: ReadonlyArray<unknown>
   readonly anyOf?: ReadonlyArray<NormalizedBlueprintPropertySpec>
   readonly oneOf?: ReadonlyArray<NormalizedBlueprintPropertySpec>
-  readonly extraAnyOf?: ReadonlyArray<ReadonlyArray<NormalizedBlueprintPropertySpec>>
-  readonly extraOneOf?: ReadonlyArray<ReadonlyArray<NormalizedBlueprintPropertySpec>>
-  readonly minLength?: number
-  readonly maxLength?: number
-  readonly pattern?: string
+  readonly allOf?: ReadonlyArray<UnionGroup>
   readonly patterns: ReadonlyArray<string>
-  readonly format?: string
-  readonly minimum?: number
-  readonly maximum?: number
-  readonly exclusiveMinimum?: number
-  readonly exclusiveMaximum?: number
-  readonly minItems?: number
-  readonly maxItems?: number
   readonly uniqueItems: boolean
   readonly items?: NormalizedBlueprintPropertySpec
 }
 
 export interface NormalizedBlueprintSchema {
   readonly required: ReadonlySet<string>
-  readonly additionalProperties: boolean
+  readonly additionalProperties: boolean | undefined
   readonly properties: ReadonlyMap<string, NormalizedBlueprintPropertySpec>
 }
 
@@ -387,6 +373,7 @@ const propertyKeywords: Record<keyof JsonSchemaPropertySpec, KeywordRule> = {
   ...metadata,
   const: isLiteral,
   enum: (v) => Array.isArray(v) && v.length > 0 && v.every(isLiteral),
+  allOf: isUnion,
   anyOf: isUnion,
   oneOf: isUnion,
   minLength: isCount,
@@ -444,7 +431,7 @@ const conjoinTypes = (
   )
 }
 
-const conjoinFormats = (
+export const conjoinFormats = (
   field: string,
   a: string | undefined,
   b: string | undefined,
@@ -478,19 +465,49 @@ const valueMatchesScalarType = (value: unknown, type: BlueprintScalarType | unde
   }
 }
 
-const hasNonLiteralConstraints = (spec: NormalizedBlueprintPropertySpec): boolean =>
-  spec.minLength !== undefined ||
-  spec.maxLength !== undefined ||
-  spec.patterns.length > 0 ||
-  spec.format !== undefined ||
-  spec.minimum !== undefined ||
-  spec.maximum !== undefined ||
-  spec.exclusiveMinimum !== undefined ||
-  spec.exclusiveMaximum !== undefined ||
-  spec.minItems !== undefined ||
-  spec.maxItems !== undefined ||
-  spec.uniqueItems ||
-  spec.items !== undefined
+function* unions(spec: NormalizedBlueprintPropertySpec) {
+  for (const part of [spec, ...(spec.allOf ?? [])]) {
+    if (part.anyOf) yield ["anyOf", part.anyOf] as const
+    if (part.oneOf) yield ["oneOf", part.oneOf] as const
+  }
+}
+
+const stringConstraints = (p: NormalizedBlueprintPropertySpec) =>
+  p.minLength !== undefined ||
+  p.maxLength !== undefined ||
+  p.patterns.length > 0 ||
+  Boolean(p.format)
+const numberConstraints = (p: NormalizedBlueprintPropertySpec) =>
+  p.minimum !== undefined ||
+  p.maximum !== undefined ||
+  p.exclusiveMinimum !== undefined ||
+  p.exclusiveMaximum !== undefined
+const arrayConstraints = (p: NormalizedBlueprintPropertySpec) =>
+  p.items !== undefined || p.minItems !== undefined || p.maxItems !== undefined || p.uniqueItems
+
+function impliedType(spec: NormalizedBlueprintPropertySpec): BlueprintScalarType | undefined {
+  if (stringConstraints(spec)) return "string"
+  if (numberConstraints(spec)) return "number"
+  if (arrayConstraints(spec)) return "array"
+}
+
+export function blueprintValueType(
+  spec: NormalizedBlueprintPropertySpec,
+): BlueprintScalarType | undefined {
+  return (
+    spec.type ??
+    impliedType(spec) ??
+    (spec.const !== undefined || spec.enum || spec.anyOf || spec.oneOf ? undefined : "string")
+  )
+}
+
+export function hasLiteralChoices(spec: NormalizedBlueprintPropertySpec) {
+  if (spec.enum || spec.const !== undefined) return true
+  for (const [kind, branches] of unions(spec)) {
+    if (extractPureLiteralUnion(branches, kind === "oneOf")) return true
+  }
+  return false
+}
 
 const extractPureLiteralUnion = (
   branches: ReadonlyArray<NormalizedBlueprintPropertySpec>,
@@ -499,11 +516,7 @@ const extractPureLiteralUnion = (
   if (branches.length === 0) return null
   const collected: Array<unknown> = []
   for (const br of branches) {
-    if (
-      hasNonLiteralConstraints(br) ||
-      (br.extraAnyOf && br.extraAnyOf.length > 0) ||
-      (br.extraOneOf && br.extraOneOf.length > 0)
-    ) {
+    if (impliedType(br) || br.allOf) {
       return null
     }
     let branchLits: ReadonlyArray<unknown> | null = null
@@ -574,58 +587,51 @@ const branchCompatibleWithType = (
   if (br.enum && br.enum.length > 0) {
     return br.enum.some((ev) => valueMatchesScalarType(ev, targetType))
   }
-  if (br.anyOf && br.anyOf.length > 0) {
-    return br.anyOf.some((sub) => branchCompatibleWithType(sub, targetType))
+  for (const [, branches] of unions(br)) {
+    if (!branches.some((sub) => branchCompatibleWithType(sub, targetType))) return false
   }
-  if (br.oneOf && br.oneOf.length > 0) {
-    return br.oneOf.some((sub) => branchCompatibleWithType(sub, targetType))
-  }
-  if (br.minLength !== undefined || br.maxLength !== undefined || br.patterns.length > 0 || br.format) {
-    return targetType === "string"
-  }
-  if (
-    br.minimum !== undefined ||
-    br.maximum !== undefined ||
-    br.exclusiveMinimum !== undefined ||
-    br.exclusiveMaximum !== undefined
-  ) {
-    return targetType === "number" || targetType === "integer"
-  }
-  if (br.items || br.minItems !== undefined || br.maxItems !== undefined || br.uniqueItems) {
-    return targetType === "array"
-  }
-  return true
+  const category = impliedType(br)
+  return !category || category === targetType || (category === "number" && targetType === "integer")
 }
 
 const validateNormalizedPropertyDef = (
   name: string,
   spec: NormalizedBlueprintPropertySpec,
 ): void => {
-  if (spec.anyOf) {
-    spec.anyOf.forEach((br, idx) => validateNormalizedPropertyDef(`${name}.anyOf[${idx}]`, br))
-  }
-  if (spec.extraAnyOf) {
-    spec.extraAnyOf.forEach((grp, gIdx) =>
-      grp.forEach((br, idx) =>
-        validateNormalizedPropertyDef(`${name}.anyOf[${gIdx + 1}][${idx}]`, br),
-      ),
+  const t = blueprintValueType(spec)
+  if (
+    (stringConstraints(spec) && t !== "string") ||
+    (numberConstraints(spec) && t !== "number" && t !== "integer") ||
+    (arrayConstraints(spec) && t !== "array")
+  ) {
+    throw new BlueprintSchemaUnsupportedError(
+      `Field "${name}" uses constraints incompatible with its type "${t}"`,
     )
   }
-  if (spec.oneOf) {
-    spec.oneOf.forEach((br, idx) => validateNormalizedPropertyDef(`${name}.oneOf[${idx}]`, br))
-  }
-  if (spec.extraOneOf) {
-    spec.extraOneOf.forEach((grp, gIdx) =>
-      grp.forEach((br, idx) =>
-        validateNormalizedPropertyDef(`${name}.oneOf[${gIdx + 1}][${idx}]`, br),
-      ),
+  if (spec.format && !["uri", "url", "https-url", "uuid", "date", "email"].includes(spec.format)) {
+    throw new BlueprintSchemaUnsupportedError(
+      `Field "${name}" uses unsupported format "${spec.format}"`,
     )
   }
-  if (spec.const !== undefined) {
-    const t = typeof spec.const
-    if (t !== "string" && t !== "boolean" && t !== "number") {
-      throw new BlueprintSchemaUnsupportedError(`Field "${name}" const value must be a primitive scalar`)
+  for (const [kind, branches] of unions(spec)) {
+    if (t && !branches.some((br) => branchCompatibleWithType(br, t)))
+      throw new BlueprintSchemaUnsupportedError(
+        `Field "${name}" ${kind} branches conflict with type "${t}"`,
+      )
+  }
+  if (t === "integer") {
+    for (const n of [spec.minimum, spec.maximum, spec.exclusiveMinimum, spec.exclusiveMaximum]) {
+      if (n !== undefined && !Number.isSafeInteger(n))
+        throw new BlueprintSchemaUnsupportedError(`Field "${name}" requires integer bounds`)
     }
+    if (
+      spec.exclusiveMinimum !== undefined &&
+      spec.exclusiveMaximum !== undefined &&
+      spec.exclusiveMaximum - spec.exclusiveMinimum <= 1
+    )
+      throw new BlueprintSchemaUnsupportedError(
+        `Field "${name}" has no integers inside its exclusive bounds`,
+      )
   }
   for (const pat of spec.patterns) {
     if (utf8Encoder.encode(pat).byteLength > MAX_REGEX_PATTERN_BYTES) {
@@ -683,11 +689,17 @@ const validateNormalizedPropertyDef = (
   ) {
     throw new BlueprintSchemaUnsupportedError(`Field "${name}" exclusiveMinimum >= maximum`)
   }
-  if (spec.items) {
-    if (spec.items.type === "array") {
-      throw new BlueprintSchemaUnsupportedError(`Field "${name}" array items cannot be nested arrays`)
-    }
-    validateNormalizedPropertyDef(`${name}.items`, spec.items)
+  if (spec.items && blueprintValueType(spec.items) === "array")
+    throw new BlueprintSchemaUnsupportedError(`Field "${name}" array items cannot be nested arrays`)
+  if (spec.const !== undefined) {
+    const error = validateNormalizedScalarValue(name, spec, spec.const)
+    if (error)
+      throw new BlueprintSchemaUnsupportedError(
+        `Field "${name}" const violates its constraints: ${error}`,
+      )
+  }
+  if (spec.enum && !spec.enum.some((v) => validateNormalizedScalarValue(name, spec, v) === null)) {
+    throw new BlueprintSchemaUnsupportedError(`Field "${name}" has no valid enum choices`)
   }
 }
 
@@ -706,41 +718,20 @@ export const conjoinNormalizedProperties = (
 
   const literalSets: Array<ReadonlyArray<unknown>> = []
   const hasConst = target.const !== undefined || sibling.const !== undefined
-  const anyOfGroups: Array<ReadonlyArray<NormalizedBlueprintPropertySpec>> = []
-  const oneOfGroups: Array<ReadonlyArray<NormalizedBlueprintPropertySpec>> = []
-
-  const collectSide = (side: NormalizedBlueprintPropertySpec): void => {
-    if (side.const !== undefined) {
-      literalSets.push([side.const])
-    }
-    if (side.enum && side.enum.length > 0) {
-      literalSets.push(side.enum)
-    }
-    if (side.anyOf && side.anyOf.length > 0) {
-      const pure = extractPureLiteralUnion(side.anyOf, false)
+  let anyOf: NormalizedBlueprintPropertySpec["anyOf"]
+  let oneOf: NormalizedBlueprintPropertySpec["oneOf"]
+  const otherGroups: UnionGroup[] = []
+  for (const side of [target, sibling]) {
+    if (side.const !== undefined) literalSets.push([side.const])
+    if (side.enum) literalSets.push(side.enum)
+    for (const [kind, branches] of unions(side)) {
+      const pure = extractPureLiteralUnion(branches, kind === "oneOf")
       if (pure) literalSets.push(pure)
-      else anyOfGroups.push(side.anyOf)
-    }
-    for (const grp of side.extraAnyOf ?? []) {
-      const pure = extractPureLiteralUnion(grp, false)
-      if (pure) literalSets.push(pure)
-      else if (grp.length > 0) anyOfGroups.push(grp)
-    }
-    if (side.oneOf && side.oneOf.length > 0) {
-      const pure = extractPureLiteralUnion(side.oneOf, true)
-      if (pure) literalSets.push(pure)
-      else oneOfGroups.push(side.oneOf)
-    }
-    for (const grp of side.extraOneOf ?? []) {
-      const pure = extractPureLiteralUnion(grp, true)
-      if (pure) literalSets.push(pure)
-      else if (grp.length > 0) oneOfGroups.push(grp)
+      else if (kind === "anyOf" && !anyOf) anyOf = branches
+      else if (kind === "oneOf" && !oneOf) oneOf = branches
+      else otherGroups.push({ [kind]: branches })
     }
   }
-
-  collectSide(target)
-  collectSide(sibling)
-
   let mergedConst: unknown = undefined
   let mergedEnum: ReadonlyArray<unknown> | undefined = undefined
   if (literalSets.length > 0) {
@@ -753,7 +744,7 @@ export const conjoinNormalizedProperties = (
     }
     if (inter.length === 0) {
       throw new BlueprintSchemaUnsupportedError(
-        `Field "${name}" has empty enum/const intersection between $ref and sibling constraints`,
+        `Field "${name}" has no values in common between literal constraints`,
       )
     }
     if (inter.length === 1 && hasConst) {
@@ -771,10 +762,9 @@ export const conjoinNormalizedProperties = (
     examples: sibling.examples ?? target.examples,
     const: mergedConst,
     enum: mergedEnum,
-    anyOf: anyOfGroups[0],
-    extraAnyOf: anyOfGroups.length > 1 ? anyOfGroups.slice(1) : undefined,
-    oneOf: oneOfGroups[0],
-    extraOneOf: oneOfGroups.length > 1 ? oneOfGroups.slice(1) : undefined,
+    anyOf,
+    oneOf,
+    allOf: otherGroups.length ? otherGroups : undefined,
     minLength: maxOptNum(target.minLength, sibling.minLength),
     maxLength: minOptNum(target.maxLength, sibling.maxLength),
     pattern: mergedPatterns[0],
@@ -790,32 +780,7 @@ export const conjoinNormalizedProperties = (
     items: mergedItems,
   }
 
-  if (out.type) {
-    const verifyCompat = (
-      kind: string,
-      grp: ReadonlyArray<NormalizedBlueprintPropertySpec>,
-    ): void => {
-      if (!grp.some((br) => branchCompatibleWithType(br, out.type!))) {
-        throw new BlueprintSchemaUnsupportedError(
-          `Field "${name}" ${kind} branches conflict with type "${out.type}"`,
-        )
-      }
-    }
-    if (out.anyOf) verifyCompat("anyOf", out.anyOf)
-    for (const grp of out.extraAnyOf ?? []) verifyCompat("anyOf", grp)
-    if (out.oneOf) verifyCompat("oneOf", out.oneOf)
-    for (const grp of out.extraOneOf ?? []) verifyCompat("oneOf", grp)
-  }
-
   validateNormalizedPropertyDef(name, out)
-  if (out.const !== undefined) {
-    const constErr = validateNormalizedScalarValue(name, out, out.const)
-    if (constErr) {
-      throw new BlueprintSchemaUnsupportedError(
-        `Field "${name}" const violates conjoined constraints: ${constErr}`,
-      )
-    }
-  }
   return out
 }
 
@@ -898,37 +863,20 @@ const normalizeRawPropertyNode = (
   }
   const patterns = collectUniquePatterns(rawPatterns)
 
-  const anyOf = Array.isArray(node["anyOf"])
-    ? node["anyOf"].map((br, idx) => {
-        if (!isRecord(br)) {
-          throw new BlueprintSchemaUnsupportedError(`${name}.anyOf[${idx}] must be an object`)
-        }
-        return normalizeRawPropertyNode(
-          `${name}.anyOf[${idx}]`,
-          br,
-          propDefs,
-          objDefNames,
-          visited,
-          depth + 1,
-        )
-      })
-    : undefined
-
-  const oneOf = Array.isArray(node["oneOf"])
-    ? node["oneOf"].map((br, idx) => {
-        if (!isRecord(br)) {
-          throw new BlueprintSchemaUnsupportedError(`${name}.oneOf[${idx}] must be an object`)
-        }
-        return normalizeRawPropertyNode(
-          `${name}.oneOf[${idx}]`,
-          br,
-          propDefs,
-          objDefNames,
-          visited,
-          depth + 1,
-        )
-      })
-    : undefined
+  function branches(kind: "anyOf" | "oneOf" | "allOf") {
+    const group = node[kind]
+    if (!Array.isArray(group)) return undefined
+    return group.map((br: Record<string, unknown>, idx: number) =>
+      normalizeRawPropertyNode(
+        `${name}.${kind}[${idx}]`,
+        br,
+        propDefs,
+        objDefNames,
+        visited,
+        depth + 1,
+      ),
+    )
+  }
 
   let items: NormalizedBlueprintPropertySpec | undefined = undefined
   if (node["items"] !== undefined) {
@@ -953,8 +901,8 @@ const normalizeRawPropertyNode = (
     examples: Array.isArray(node["examples"]) ? node["examples"] : undefined,
     const: node["const"],
     enum: Array.isArray(node["enum"]) ? node["enum"] : undefined,
-    anyOf,
-    oneOf,
+    anyOf: branches("anyOf"),
+    oneOf: branches("oneOf"),
     minLength: typeof node["minLength"] === "number" ? node["minLength"] : undefined,
     maxLength: typeof node["maxLength"] === "number" ? node["maxLength"] : undefined,
     pattern: patterns[0],
@@ -973,7 +921,10 @@ const normalizeRawPropertyNode = (
   }
 
   validateNormalizedPropertyDef(name, spec)
-  return spec
+  return (branches("allOf") ?? []).reduce(
+    (current, part) => conjoinNormalizedProperties(name, current, part),
+    spec,
+  )
 }
 
 const resolveRootObjectSchema = (
@@ -1025,7 +976,7 @@ const resolveRootObjectSchema = (
   if (refRaw === "") {
     return {
       required: ownRequired,
-      additionalProperties: ownAdditionalProperties !== false,
+      additionalProperties: ownAdditionalProperties,
       properties: ownProps,
     }
   }
@@ -1055,22 +1006,29 @@ const resolveRootObjectSchema = (
     depth + 1,
   )
 
-  const mergedProps = new Map<string, NormalizedBlueprintPropertySpec>(resolvedTarget.properties)
-  for (const [key, ownProp] of ownProps.entries()) {
-    const existing = mergedProps.get(key)
-    mergedProps.set(
-      key,
-      existing ? conjoinNormalizedProperties(key, existing, ownProp) : ownProp,
-    )
-  }
-  const mergedRequired = new Set<string>(resolvedTarget.required)
-  for (const req of ownRequired) {
-    mergedRequired.add(req)
+  return mergeFields(resolvedTarget, {
+    properties: ownProps,
+    required: ownRequired,
+    additionalProperties: ownAdditionalProperties,
+  })
+}
+
+export function mergeFields(
+  base: NormalizedBlueprintSchema,
+  patch: NormalizedBlueprintSchema,
+): NormalizedBlueprintSchema {
+  const properties = new Map(base.properties)
+  for (const [key, field] of patch.properties) {
+    const prior = properties.get(key)
+    properties.set(key, prior ? conjoinNormalizedProperties(key, prior, field) : field)
   }
   return {
-    required: mergedRequired,
-    additionalProperties: resolvedTarget.additionalProperties && ownAdditionalProperties !== false,
-    properties: mergedProps,
+    properties,
+    required: new Set([...base.required, ...patch.required]),
+    additionalProperties:
+      base.additionalProperties === false
+        ? false
+        : (patch.additionalProperties ?? base.additionalProperties),
   }
 }
 
@@ -1083,7 +1041,8 @@ export const parseAndNormalizeBlueprintSchema = (
   rawInput: string | Record<string, unknown>,
 ): NormalizedBlueprintSchema => {
   const text = typeof rawInput === "string" ? rawInput.trim() : undefined
-  if (text === "") return { required: new Set(), additionalProperties: true, properties: new Map() }
+  if (text === "")
+    return { required: new Set(), additionalProperties: undefined, properties: new Map() }
   const checkSize = (raw: string) => {
     if (utf8Encoder.encode(raw).byteLength > MAX_SCHEMA_BYTES) {
       throw new BlueprintSchemaUnsupportedError(
@@ -1199,46 +1158,33 @@ const checkNumericConstraints = (
   return null
 }
 
-const validateAnyOfGroup = (
+function validateAlternatives(
   name: string,
+  kind: "anyOf" | "oneOf",
   branches: ReadonlyArray<NormalizedBlueprintPropertySpec>,
-  val: unknown,
-): string | null => {
-  let firstErr: string | null = null
-  for (let i = 0; i < branches.length; i += 1) {
-    const err = validateNormalizedScalarValue(`${name}.anyOf[${i}]`, branches[i]!, val)
-    if (err === null) {
-      return null
-    }
-    if (firstErr === null) {
-      firstErr = err
-    }
-  }
-  return `Field "${name}" does not match any allowed anyOf branch (${firstErr ?? "no match"})`
-}
-
-const validateOneOfGroup = (
-  name: string,
-  branches: ReadonlyArray<NormalizedBlueprintPropertySpec>,
-  val: unknown,
-): string | null => {
-  let matches = 0
-  let firstErr: string | null = null
-  for (let i = 0; i < branches.length; i += 1) {
-    const err = validateNormalizedScalarValue(`${name}.oneOf[${i}]`, branches[i]!, val)
-    if (err === null) {
-      matches += 1
-    } else if (firstErr === null) {
-      firstErr = err
+  value: unknown,
+): string | null {
+  let matched = false
+  const problems = new Set<string>()
+  for (const branch of branches) {
+    const error = validateNormalizedScalarValue(name, branch, value)
+    if (error === null) {
+      if (kind === "anyOf") return null
+      if (matched) return `${name} must match exactly one option. This value matches several.`
+      matched = true
+    } else {
+      problems.add(error)
     }
   }
-  if (matches !== 1) {
-    if (matches === 0) {
-      return `Field "${name}" does not match any oneOf branch (${firstErr ?? "no match"})`
-    }
-    return `Field "${name}" matched ${matches} oneOf branches (expected 1)`
+  if (matched) return null
+  const reasons = [...problems]
+  if (reasons.length === 1) return reasons[0]!
+  const prefix = `${name} must be `
+  if (reasons.length <= 4 && reasons.every((r) => r.startsWith(prefix))) {
+    const alternatives = new Intl.ListFormat("en", { type: "disjunction" })
+    return prefix + alternatives.format(reasons.map((r) => r.slice(prefix.length)))
   }
-  return null
+  return `${name} does not match any option. ${reasons[0]}`
 }
 
 const validateNormalizedScalarValue = (
@@ -1252,66 +1198,12 @@ const validateNormalizedScalarValue = (
   if (spec.enum && spec.enum.length > 0 && !matchesAllowedList(spec.enum, val)) {
     return `Field "${name}" must be one of: ${spec.enum.map(String).join(", ")}`
   }
-  if (spec.anyOf && spec.anyOf.length > 0) {
-    const err = validateAnyOfGroup(name, spec.anyOf, val)
-    if (err) return err
+  for (const [kind, branches] of unions(spec)) {
+    const error = validateAlternatives(name, kind, branches, val)
+    if (error) return error
   }
-  for (const grp of spec.extraAnyOf ?? []) {
-    if (grp.length > 0) {
-      const err = validateAnyOfGroup(name, grp, val)
-      if (err) return err
-    }
-  }
-  if (spec.oneOf && spec.oneOf.length > 0) {
-    const err = validateOneOfGroup(name, spec.oneOf, val)
-    if (err) return err
-  }
-  for (const grp of spec.extraOneOf ?? []) {
-    if (grp.length > 0) {
-      const err = validateOneOfGroup(name, grp, val)
-      if (err) return err
-    }
-  }
-
-  let fieldType = spec.type
-  if (!fieldType) {
-    const hasUnionOrLiteral =
-      spec.const !== undefined ||
-      (spec.enum && spec.enum.length > 0) ||
-      (spec.anyOf && spec.anyOf.length > 0) ||
-      (spec.oneOf && spec.oneOf.length > 0) ||
-      (spec.extraAnyOf && spec.extraAnyOf.length > 0) ||
-      (spec.extraOneOf && spec.extraOneOf.length > 0)
-    if (hasUnionOrLiteral) {
-      if (
-        spec.minLength !== undefined ||
-        spec.maxLength !== undefined ||
-        spec.patterns.length > 0 ||
-        spec.format !== undefined
-      ) {
-        fieldType = "string"
-      } else if (
-        spec.minimum !== undefined ||
-        spec.maximum !== undefined ||
-        spec.exclusiveMinimum !== undefined ||
-        spec.exclusiveMaximum !== undefined
-      ) {
-        fieldType = "number"
-      } else if (
-        spec.items !== undefined ||
-        spec.minItems !== undefined ||
-        spec.maxItems !== undefined ||
-        spec.uniqueItems
-      ) {
-        fieldType = "array"
-      } else {
-        return null
-      }
-    } else {
-      fieldType = "string"
-    }
-  }
-
+  const fieldType = blueprintValueType(spec)
+  if (!fieldType) return null
   switch (fieldType) {
     case "string": {
       if (typeof val !== "string") {
@@ -1417,15 +1309,12 @@ const allowsEmptyRequiredString = (spec: NormalizedBlueprintPropertySpec): boole
   if (spec.minLength === 0) return true
   if (spec.const === "") return true
   if (spec.enum && matchesAllowedList(spec.enum, "")) return true
-  const groupAllows = (branches: ReadonlyArray<NormalizedBlueprintPropertySpec>): boolean =>
-    branches.some(allowsEmptyRequiredString)
-  if (spec.anyOf && groupAllows(spec.anyOf)) {
-    if ((spec.extraAnyOf ?? []).every(groupAllows)) return true
+  let found = false
+  for (const [, branches] of unions(spec)) {
+    if (!branches.some(allowsEmptyRequiredString)) return false
+    found = true
   }
-  if (spec.oneOf && groupAllows(spec.oneOf)) {
-    if ((spec.extraOneOf ?? []).every(groupAllows)) return true
-  }
-  return false
+  return found
 }
 
 const parseFreeformTokens = (rawValue: unknown): ReadonlyArray<unknown> => {
@@ -1470,11 +1359,12 @@ export const coerceBlueprintFieldValue = (
 ):
   | { readonly ok: true; readonly value: unknown }
   | { readonly ok: false; readonly error: string } => {
-  if (spec.type === "array") {
+  const type = blueprintValueType(spec)
+  if (type === "array") {
     if (!Array.isArray(rawValue) && typeof rawValue !== "string")
       return { ok: false, error: "Expected a list of values." }
     const tokens = parseFreeformTokens(rawValue)
-    const itemType = spec.items?.type
+    const itemType = spec.items ? blueprintValueType(spec.items) : undefined
     if (itemType === "boolean") {
       const coerced: Array<boolean> = []
       for (const tok of tokens) {
@@ -1507,13 +1397,13 @@ export const coerceBlueprintFieldValue = (
     }
   }
 
-  if (spec.type === "integer" || spec.type === "number") {
+  if (type === "integer" || type === "number") {
     if (typeof rawValue === "string" && rawValue.trim() === "")
       return { ok: true, value: undefined }
-    return coerceNumber(rawValue, spec.type)
+    return coerceNumber(rawValue, type)
   }
 
-  if (spec.type === "boolean") {
+  if (type === "boolean") {
     if (typeof rawValue === "boolean") {
       return { ok: true, value: rawValue }
     }
@@ -1583,7 +1473,7 @@ export const validateBlueprintPayload = (
   }
   for (const [key, value] of Object.entries(payload)) {
     if (schema.properties.has(key) || value === undefined) continue
-    if (!schema.additionalProperties) {
+    if (schema.additionalProperties === false) {
       errors[key] = `Unknown field "${key}" is not permitted by blueprint schema`
     } else {
       normalized[key] = value
