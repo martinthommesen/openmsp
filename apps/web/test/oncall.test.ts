@@ -215,6 +215,7 @@ it("keeps pinned targets until resolution and only replays to the same active de
   const request = {
     tenantId,
     escalationPolicyId: policyId,
+    expectedTeamVersion: 1n,
     expectedPolicyVersion: 1n,
     summary: "Offline",
     idempotencyKey: "page",

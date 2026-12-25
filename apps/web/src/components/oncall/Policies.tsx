@@ -417,14 +417,14 @@ export function Policies({ data, draft }: { data: OnCall; draft: Draft }) {
         {data.scheduleList.isError && (
           <ReadState read={data.scheduleList} name="Rotations" />
         )}
-        {data.policyList.isSuccess && !data.policies.length && (
-          <p {...stylex.props(ui.description)}>
-            No policies yet.{" "}
-            {data.teams.length
-              ? "Choose which team to page and what happens if no one responds."
-              : "Set up a team first."}
-          </p>
-        )}
+        {data.policyList.isSuccess &&
+          !data.policies.length &&
+          !!data.teams.length && (
+            <p {...stylex.props(ui.description)}>
+              No policies yet. Choose which team to page and what happens if no
+              one responds.
+            </p>
+          )}
         <ul {...stylex.props(layout.list)}>
           {data.policies.map((p) => (
             <li key={p.id} {...stylex.props(layout.item)}>

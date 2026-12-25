@@ -70,6 +70,19 @@ func canonicalRequestSHA256(msg proto.Message) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func reviewedResourceID(raw *string, expected int64) (string, error) {
+	if raw == nil && expected == 0 {
+		return "", nil
+	}
+	if raw != nil {
+		key := strings.ToLower(strings.TrimSpace(*raw))
+		if id.IsUUID(key) && expected > 0 {
+			return key, nil
+		}
+	}
+	return "", connect.NewError(connect.CodeInvalidArgument, errors.New("create without an ID or version, or provide the ID and current version to edit or remove"))
+}
+
 func mapStoreErrorToConnect(err error) error {
 	if err == nil {
 		return nil
@@ -79,9 +92,9 @@ func mapStoreErrorToConnect(err error) error {
 		return ce
 	}
 	switch {
-	case errors.Is(err, sla.ErrInvalid), errors.Is(err, sla.ErrCalendarNotFound), errors.Is(err, oncall.ErrTarget):
+	case errors.Is(err, postgres.ErrTeamSlug), errors.Is(err, sla.ErrInvalid), errors.Is(err, sla.ErrCalendarNotFound), errors.Is(err, oncall.ErrTarget):
 		return connect.NewError(connect.CodeInvalidArgument, err)
-	case errors.Is(err, postgres.ErrTimelineDuplicate), errors.Is(err, sla.ErrNameTaken), errors.Is(err, oncall.ErrNameTaken):
+	case errors.Is(err, postgres.ErrTeamExists), errors.Is(err, postgres.ErrTimelineDuplicate), errors.Is(err, sla.ErrNameTaken), errors.Is(err, oncall.ErrNameTaken):
 		return connect.NewError(connect.CodeAlreadyExists, err)
 	case errors.Is(err, sla.ErrReferenced), errors.Is(err, oncall.ErrScheduleInUse), errors.Is(err, oncall.ErrUnavailable):
 		return connect.NewError(connect.CodeFailedPrecondition, err)

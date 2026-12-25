@@ -93,6 +93,10 @@ message Team {
   string paging_webhook = 5;
   google.protobuf.Timestamp created_at = 6;
   string paging_webhook_secret_ref_uri = 7;
+  int64 version = 8;
+  // Management source and full webhook settings are only returned to team administrators.
+  optional bool scim_managed = 9;
+  string paging_webhook_host = 10;
 }
 
 message PartyRole {
@@ -244,6 +248,9 @@ message UpsertTeamRequest {
   string display_name = 4;
   string paging_webhook = 5;
   string paging_webhook_secret_ref_uri = 6;
+  // Omit both to create. Supply both to edit the reviewed team.
+  optional string team_id = 7;
+  int64 expected_version = 8;
 }
 
 message UpsertTeamResponse {
@@ -265,6 +272,7 @@ message DeleteTeamRequest {
   string tenant_id = 1;
   string team_id = 2;
   string idempotency_key = 3;
+  int64 expected_version = 4;
 }
 
 message DeleteTeamResponse {

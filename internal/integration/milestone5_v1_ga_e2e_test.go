@@ -677,7 +677,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 	}
 
 	trigRes, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version,
+		IdempotencyKey: id.NewV7(), ExpectedTeamVersion: 1, ExpectedPolicyVersion: polRes.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polRes.Msg.Policy.Id,
 		Summary:            "Live Temporal Durable Escalation Verification",
@@ -747,7 +747,7 @@ func TestLiveMilestone5V1ProductionGAStack(t *testing.T) {
 		t.Fatalf("B33 CreateWorkItem: %v", err)
 	}
 	b33PageRes, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version,
+		IdempotencyKey: id.NewV7(), ExpectedTeamVersion: 1, ExpectedPolicyVersion: polRes.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polRes.Msg.Policy.Id,
 		WorkItemId:         b33WI.Msg.WorkItem.Id,

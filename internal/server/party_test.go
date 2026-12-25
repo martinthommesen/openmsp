@@ -21,9 +21,9 @@ func (c tenantClient) teamMember(t *testing.T, team, member string) bool {
 	return slices.Contains(members, member)
 }
 
-func (c tenantClient) deleteTeam(t *testing.T, team string) error {
+func (c tenantClient) deleteTeam(t *testing.T, team string, version int64) error {
 	t.Helper()
-	_, err := c.cp.DeleteTeam(t.Context(), v101AuthReq(&v1.DeleteTeamRequest{TenantId: c.tenant, TeamId: team, IdempotencyKey: id.NewV7()}, c.token))
+	_, err := c.cp.DeleteTeam(t.Context(), v101AuthReq(&v1.DeleteTeamRequest{TenantId: c.tenant, TeamId: team, ExpectedVersion: version, IdempotencyKey: id.NewV7()}, c.token))
 	return err
 }
 
@@ -42,7 +42,7 @@ func TestTeamChangeOwnership(t *testing.T) {
 			if err := set(group, user, true); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("manual member removal: %v", err)
 			}
-			if err := c.deleteTeam(t, group); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			if err := c.deleteTeam(t, group, 1); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("manual group removal: %v", err)
 			}
 			save := func(slug string) (*connect.Response[v1.UpsertTeamResponse], error) {
@@ -58,7 +58,7 @@ func TestTeamChangeOwnership(t *testing.T) {
 			if _, err := c.cp.State.Authz.WriteRelationships(ctx, authz.Changes{Touch: []authz.Relationship{{ResourceType: authz.TypeTeam, ResourceID: absent, Relation: "member", SubjectType: authz.TypeUser, SubjectID: user}}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.deleteTeam(t, absent); connect.CodeOf(err) != connect.CodeNotFound || !c.teamMember(t, absent, user) {
+			if err := c.deleteTeam(t, absent, 1); connect.CodeOf(err) != connect.CodeNotFound || !c.teamMember(t, absent, user) {
 				t.Fatalf("deleted unrelated team: %v", err)
 			}
 			if err := set(absent, user, false); connect.CodeOf(err) != connect.CodeNotFound {
@@ -82,7 +82,7 @@ func TestTeamChangeOwnership(t *testing.T) {
 			if err := set(target, user, false); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("added deleted user: %v", err)
 			}
-			if err := c.deleteTeam(t, target); err != nil || c.hasTeam(t, target) {
+			if err := c.deleteTeam(t, target, 1); err != nil || c.hasTeam(t, target) {
 				t.Fatalf("delete manual team: %v", err)
 			}
 		})
@@ -227,6 +227,147 @@ func TestConcurrentPartyGrants(t *testing.T) {
 			}
 			if replay, err := send(i); err != nil || !proto.Equal(replay.Msg, result) {
 				t.Fatalf("stored label did not match the winning request: %v %v", replay, err)
+			}
+		})
+	}
+}
+
+func TestTeamConfigurationReviews(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{true: "postgres", false: "memory"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			save := func(req *v1.UpsertTeamRequest) (*connect.Response[v1.UpsertTeamResponse], error) {
+				return c.cp.UpsertTeam(ctx, v101AuthReq(proto.CloneOf(req), c.token))
+			}
+			create := &v1.UpsertTeamRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), Slug: "Platform", DisplayName: "Original", PagingWebhook: "https://pager.example.test/v1/receive", PagingWebhookSecretRefUri: "openbao://tenants/" + c.tenant + "/pager"}
+			first, err := save(create)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tm := first.Msg.Team
+			if tm.Version != 1 || tm.Slug != "platform" || tm.PagingWebhookHost != "pager.example.test" || tm.ScimManaged == nil || tm.GetScimManaged() {
+				t.Errorf("created configuration: %v", tm)
+			}
+			if replay, err := save(create); err != nil || !proto.Equal(first.Msg, replay.Msg) {
+				t.Fatal("lost create receipt", err)
+			}
+			duplicate := proto.CloneOf(create)
+			duplicate.IdempotencyKey = id.NewV7()
+			duplicate.PagingWebhook = ""
+			duplicate.PagingWebhookSecretRefUri = ""
+			if _, err := save(duplicate); connect.CodeOf(err) != connect.CodeAlreadyExists {
+				t.Errorf("unreviewed update: %v", err)
+			}
+			duplicate.IdempotencyKey = id.NewV7()
+			duplicate.Slug = "PLATFORM"
+			if _, err := save(duplicate); connect.CodeOf(err) != connect.CodeAlreadyExists {
+				t.Errorf("ambiguous route: %v", err)
+			}
+			for _, bad := range []string{"", "contains blanks", id.NewV7()} {
+				duplicate.IdempotencyKey = id.NewV7()
+				duplicate.Slug = bad
+				if _, err := save(duplicate); connect.CodeOf(err) != connect.CodeInvalidArgument {
+					t.Errorf("bad routing key %q: %v", bad, err)
+				}
+			}
+			edit := proto.CloneOf(create)
+			edit.TeamId = proto.String(strings.ToUpper(tm.Id))
+			edit.IdempotencyKey = id.NewV7()
+			if _, err := save(edit); connect.CodeOf(err) != connect.CodeInvalidArgument {
+				t.Errorf("missing team version: %v", err)
+			}
+			edit.ExpectedVersion = 1
+			edit.Slug = "another-team"
+			edit.IdempotencyKey = id.NewV7()
+			if _, err := save(edit); connect.CodeOf(err) != connect.CodeInvalidArgument {
+				t.Errorf("mutable slug: %v", err)
+			}
+			edit.Slug = tm.Slug
+			winner := singleCommit(t, 2, connect.CodeAborted, func(i int) (*connect.Response[v1.UpsertTeamResponse], error) {
+				req := proto.CloneOf(edit)
+				req.IdempotencyKey = id.NewV7()
+				req.DisplayName = []string{"North", "South"}[i]
+				return save(req)
+			})
+			if winner.Team.Id != tm.Id || winner.Team.Version != 2 || !proto.Equal(winner.Team.CreatedAt, tm.CreatedAt) {
+				t.Fatal(winner)
+			}
+			remove := &v1.DeleteTeamRequest{TenantId: c.tenant, TeamId: tm.Id, IdempotencyKey: id.NewV7(), ExpectedVersion: 1}
+			if _, err := c.cp.DeleteTeam(ctx, v101AuthReq(remove, c.token)); connect.CodeOf(err) != connect.CodeAborted {
+				t.Errorf("stale deletion: %v", err)
+			}
+			rows, err := c.cp.ListTeams(ctx, v101AuthReq(&v1.ListTeamsRequest{TenantId: c.tenant}, c.token))
+			if err != nil || !slices.ContainsFunc(rows.Msg.Teams, func(row *v1.Team) bool { return proto.Equal(row, winner.Team) }) {
+				t.Fatalf("current team: %v %v", rows, err)
+			}
+			remove.ExpectedVersion = winner.Team.Version
+			remove.IdempotencyKey = id.NewV7()
+			if _, err := c.cp.DeleteTeam(ctx, v101AuthReq(remove, c.token)); err != nil {
+				t.Fatal(err)
+			}
+			create.IdempotencyKey = id.NewV7()
+			next, err := save(create)
+			if err != nil || next.Msg.Team.Id == tm.Id {
+				t.Fatalf("recreated team: %v %v", next, err)
+			}
+			if _, err := save(edit); connect.CodeOf(err) != connect.CodeNotFound {
+				t.Errorf("old edit replaced new team: %v", err)
+			}
+		})
+	}
+}
+
+func TestTeamDirectoryProjection(t *testing.T) {
+	for _, pg := range []bool{false, true} {
+		t.Run(map[bool]string{true: "postgres", false: "memory"}[pg], func(t *testing.T) {
+			c := commandClient(t, pg)
+			ctx := t.Context()
+			do := c.scim(t).do
+			user := do("POST", "/Users", `{"externalId":"reader","userName":"reader@corp.example"}`, 201)["id"].(string)
+			if _, err := c.cp.UpsertPartyRole(ctx, v101AuthReq(&v1.UpsertPartyRoleRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), RoleName: "Operator", EngagedSubjectId: user, SpicedbRelation: "client_operator"}, c.token)); err != nil {
+				t.Fatal(err)
+			}
+			_, operator := bearerOption(t, c.cp.State, user, "client_it_staff", c.tenant)
+			lookup := func(token, key string) *v1.Team {
+				t.Helper()
+				rows, err := c.cp.ListTeams(ctx, v101AuthReq(&v1.ListTeamsRequest{TenantId: c.tenant}, token))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range rows.Msg.Teams {
+					if row.Id == key {
+						return row
+					}
+				}
+				t.Fatalf("missing team %s", key)
+				return nil
+			}
+			group := do("POST", "/Groups", `{"externalId":"staff","displayName":"Payroll"}`, 201)["id"].(string)
+			do("PUT", "/Groups/"+group, `{"externalId":"staff","displayName":"Finance","members":[]}`, 200)
+			if row := lookup(c.token, group); row.Slug != "payroll" || row.DisplayName != "Finance" || row.Version != 2 || !row.GetScimManaged() {
+				t.Fatal(row)
+			}
+			req := &v1.UpsertTeamRequest{TenantId: c.tenant, Slug: "finance", PagingWebhookSecretRefUri: "openbao://tenants/" + c.tenant + "/pager"}
+			for _, url := range []string{"", "https://pager.example.test/receive#fragment", "https://pager.example.test:0", "https://pager.example.test:65536"} {
+				req.IdempotencyKey = id.NewV7()
+				req.PagingWebhook = url
+				if _, err := c.cp.UpsertTeam(ctx, v101AuthReq(req, c.token)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+					t.Fatalf("webhook %q: %v", url, err)
+				}
+			}
+			req.IdempotencyKey = id.NewV7()
+			req.PagingWebhook = "https://pager.example.test:8443/hooks/receive?queue=accounts"
+			created, err := c.cp.UpsertTeam(ctx, v101AuthReq(req, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			team := created.Msg.Team
+			if row := lookup(operator, team.Id); row.PagingWebhook != "" || row.PagingWebhookSecretRefUri != "" || row.ScimManaged != nil || row.PagingWebhookHost != "pager.example.test:8443" {
+				t.Errorf("operator projection: %v", row)
+			}
+			if row := lookup(c.token, team.Id); !proto.Equal(row, team) {
+				t.Errorf("administrator projection: %v", row)
 			}
 		})
 	}

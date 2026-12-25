@@ -246,8 +246,14 @@ func ValidateHubCallbackURLAtRegistration(callbackURL string, requireHTTPS, bloc
 	if err != nil || u.Host == "" {
 		return errors.New("malformed webhook callback_url")
 	}
-	if u.User != nil {
-		return errors.New("webhook callback_url must not embed URL userinfo credentials")
+	if u.User != nil || strings.Contains(callbackURL, "#") {
+		return errors.New("remove user information and fragments from the webhook URL")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return errors.New("webhook port must be between 1 and 65535")
+		}
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {

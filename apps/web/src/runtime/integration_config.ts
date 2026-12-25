@@ -28,6 +28,7 @@ export function callbackError(raw: string) {
   if (!raw.trim()) return
   try {
     const url = new URL(raw.trim())
+    if (url.port === "0") return "Choose a port between 1 and 65535."
     if (
       url.protocol === "https:" &&
       url.hostname &&

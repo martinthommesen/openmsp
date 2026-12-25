@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -33,14 +35,37 @@ func (s *State) managedTeamLocked(tenant, team string) bool {
 	return false
 }
 
-func (s *State) manualTeamLocked(tenant, team string) error {
-	if !slices.ContainsFunc(s.teams[tenant], func(t *v1.Team) bool { return t.Id == team }) {
-		return pgx.ErrNoRows
-	}
-	if s.managedTeamLocked(tenant, team) {
-		return postgres.ErrManagedTeam
+func (s *State) findTeamLocked(tenant, ref string) *v1.Team {
+	for _, row := range s.teams[tenant] {
+		if row.Id == ref || row.Slug == ref {
+			return row
+		}
 	}
 	return nil
+}
+
+func (s *State) manualTeamLocked(tenant, team string) (int, error) {
+	idx := slices.IndexFunc(s.teams[tenant], func(row *v1.Team) bool { return row.Id == team })
+	if idx < 0 {
+		return -1, pgx.ErrNoRows
+	}
+	if s.managedTeamLocked(tenant, team) {
+		return -1, postgres.ErrManagedTeam
+	}
+	return idx, nil
+}
+
+var teamSlug = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// Operators need the destination for page review. Only administrators need
+// the webhook path, query, signing reference and directory ownership.
+func projectTeam(tm *v1.Team, admin bool) {
+	if u, err := url.Parse(tm.PagingWebhook); err == nil {
+		tm.PagingWebhookHost = u.Host
+	}
+	if !admin {
+		tm.PagingWebhook, tm.PagingWebhookSecretRefUri, tm.ScimManaged = "", "", nil
+	}
 }
 
 func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Request[v1.UpsertTeamRequest]) (*connect.Response[v1.UpsertTeamResponse], error) {
@@ -49,9 +74,13 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 	if err != nil {
 		return nil, err
 	}
-	slug := strings.TrimSpace(m.Slug)
-	if slug == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("team slug is required"))
+	key, err := reviewedResourceID(m.TeamId, m.ExpectedVersion)
+	if err != nil {
+		return nil, err
+	}
+	slug := strings.ToLower(strings.TrimSpace(m.Slug))
+	if !teamSlug.MatchString(slug) || id.IsUUID(slug) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("use 1 to 63 letters a-z or digits with optional internal hyphens for the team slug, excluding UUIDs"))
 	}
 	displayName := strings.TrimSpace(m.DisplayName)
 	if displayName == "" {
@@ -66,16 +95,13 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 		}
 	}
 	secretRef := strings.TrimSpace(m.PagingWebhookSecretRefUri)
-	if secretRef != "" {
-		expectedPrefix := "openbao://tenants/" + scope.tenant + "/"
-		if strings.Contains(secretRef, "..") || strings.Contains(secretRef, "\\") || strings.Contains(secretRef, "%") || !strings.HasPrefix(secretRef, expectedPrefix) || len(secretRef) <= len(expectedPrefix) {
-			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("paging_webhook_secret_ref_uri must begin with %q without path traversal", expectedPrefix))
-		}
+	if secretRef != "" && (webhookURL == "" || !validTenantSecretRef(scope.tenant, secretRef)) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a paging signing reference requires a webhook URL and a valid OpenBao path for this tenant"))
 	}
 
 	return runIdempotent(ctx, s.State, scope.caller, scope.tenant, openmspv1connect.PartyServiceUpsertTeamProcedure, m.IdempotencyKey, m, func(ctx context.Context) (*v1.UpsertTeamResponse, error) {
 		st, tenant := s.State, scope.tenant
-		tm := &v1.Team{Id: id.NewV7(), TenantId: tenant, Slug: slug, DisplayName: displayName, PagingWebhook: webhookURL, PagingWebhookSecretRefUri: secretRef, CreatedAt: timestamppb.Now()}
+		tm := &v1.Team{Id: key, Version: m.ExpectedVersion, TenantId: tenant, Slug: slug, DisplayName: displayName, PagingWebhook: webhookURL, PagingWebhookSecretRefUri: secretRef, CreatedAt: timestamppb.Now()}
 		idx := -1
 		if db := st.PGStore; db != nil {
 			if err := db.UpsertTeam(ctx, scope.session, tm); err != nil {
@@ -87,27 +113,45 @@ func (s *ControlPlaneServer) UpsertTeam(ctx context.Context, req *connect.Reques
 			if err := st.checkDirectoryLocked(tenant); err != nil {
 				return nil, err
 			}
-			idx = slices.IndexFunc(st.teams[tenant], func(t *v1.Team) bool { return t.Slug == slug })
-			if idx >= 0 {
-				prev := st.teams[tenant][idx]
-				if st.managedTeamLocked(tenant, prev.Id) {
-					return nil, postgres.ErrManagedTeam
+			if key == "" {
+				if prev := st.findTeamLocked(tenant, slug); prev != nil {
+					if st.managedTeamLocked(tenant, prev.Id) {
+						return nil, postgres.ErrManagedTeam
+					}
+					return nil, postgres.ErrTeamExists
 				}
-				tm.Id, tm.CreatedAt = prev.Id, prev.CreatedAt
+				tm.Id = id.NewV7()
+			} else {
+				var err error
+				idx, err = st.manualTeamLocked(tenant, key)
+				if err != nil {
+					return nil, err
+				}
+				prev := st.teams[tenant][idx]
+				if prev.Version != tm.Version {
+					return nil, postgres.ErrVersionConflict
+				}
+				if prev.Slug != tm.Slug {
+					return nil, postgres.ErrTeamSlug
+				}
+				tm.CreatedAt = prev.CreatedAt
 			}
+			tm.Version++
 		}
-		seal, err := st.AppendAuditContext(ctx, scope.session, tenant, scope.caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": slug})
+		seal, err := st.AppendAuditContext(ctx, scope.session, tenant, scope.caller, "team.upserted", "openmsp://team/"+tm.Id, map[string]any{"slug": slug, "version": tm.Version})
 		if err != nil {
 			return nil, err
 		}
 		if st.PGStore == nil {
-			saved := proto.Clone(tm).(*v1.Team)
+			saved := proto.CloneOf(tm)
 			if idx < 0 {
 				st.teams[tenant] = append(st.teams[tenant], saved)
 			} else {
 				st.teams[tenant][idx] = saved
 			}
 		}
+		tm.ScimManaged = proto.Bool(false)
+		projectTeam(tm, true)
 		return &v1.UpsertTeamResponse{Team: tm, AuditSeal: seal}, nil
 	})
 }
@@ -117,6 +161,11 @@ func (s *ControlPlaneServer) ListTeams(ctx context.Context, req *connect.Request
 	if err != nil {
 		return nil, err
 	}
+	err = s.State.CheckPermissionContext(ctx, scope.caller, scope.tenant, PermManageTenantAdmin, true)
+	if err != nil && connect.CodeOf(err) != connect.CodePermissionDenied {
+		return nil, err
+	}
+	admin := err == nil
 	var rows []*v1.Team
 	if db := s.State.PGStore; db != nil {
 		rows, err = db.ListTeamsByTenant(ctx, scope.session, scope.tenant)
@@ -126,7 +175,16 @@ func (s *ControlPlaneServer) ListTeams(ctx context.Context, req *connect.Request
 	} else {
 		s.State.mu.RLock()
 		rows = CloneSlice(s.State.teams[scope.tenant])
+		if admin {
+			for _, tm := range rows {
+				tm.ScimManaged = proto.Bool(s.State.managedTeamLocked(scope.tenant, tm.Id))
+			}
+		}
 		s.State.mu.RUnlock()
+		slices.SortFunc(rows, func(a, b *v1.Team) int { return strings.Compare(a.Slug, b.Slug) })
+	}
+	for _, tm := range rows {
+		projectTeam(tm, admin)
 	}
 	result, page, err := paginateSlice(rows, req.Msg.Page)
 	if err != nil {
@@ -164,13 +222,14 @@ func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Reques
 	if err != nil {
 		return nil, err
 	}
-	tenant, team := scope.tenant, strings.ToLower(strings.TrimSpace(m.TeamId))
-	if !id.IsUUID(team) {
-		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("a valid team ID is required"))
+	tenant := scope.tenant
+	team, err := reviewedResourceID(&m.TeamId, m.ExpectedVersion)
+	if err != nil {
+		return nil, err
 	}
 	return runIdempotent(ctx, st, scope.caller, tenant, openmspv1connect.PartyServiceDeleteTeamProcedure, m.IdempotencyKey, m, func(ctx context.Context) (*v1.DeleteTeamResponse, error) {
 		if db := st.PGStore; db != nil {
-			if err := db.DeleteTeam(ctx, scope.session, tenant, team); err != nil {
+			if err := db.DeleteTeam(ctx, scope.session, tenant, team, m.ExpectedVersion); err != nil {
 				return nil, err
 			}
 		} else {
@@ -179,8 +238,12 @@ func (s *ControlPlaneServer) DeleteTeam(ctx context.Context, req *connect.Reques
 			if err := st.checkDirectoryLocked(tenant); err != nil {
 				return nil, err
 			}
-			if err := st.manualTeamLocked(tenant, team); err != nil {
+			idx, err := st.manualTeamLocked(tenant, team)
+			if err != nil {
 				return nil, err
+			}
+			if st.teams[tenant][idx].Version != m.ExpectedVersion {
+				return nil, postgres.ErrVersionConflict
 			}
 			if st.teamHasPagingLocked(tenant, team) {
 				return nil, postgres.ErrTeamReferenced
@@ -239,7 +302,7 @@ func (s *ControlPlaneServer) SetTeamMember(ctx context.Context, req *connect.Req
 					return nil, err
 				}
 			}
-			if err := st.manualTeamLocked(tenant, team); err != nil {
+			if _, err := st.manualTeamLocked(tenant, team); err != nil {
 				return nil, err
 			}
 		}

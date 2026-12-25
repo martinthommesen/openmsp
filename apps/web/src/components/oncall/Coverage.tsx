@@ -129,11 +129,6 @@ export function Coverage({ data, draft }: { data: OnCall; draft: Draft }) {
         <Outcome value={feedback} />
         <ReadState read={data.scheduleList} name="Rotations" />
         {data.canManage && <ReadState read={clock} name="Time zones" />}
-        {data.teamList.isSuccess && !data.teams.length && (
-          <p {...stylex.props(ui.description)}>
-            Set up a team for this tenant before creating a rotation.
-          </p>
-        )}
         {data.scheduleList.isSuccess &&
           !data.schedules.length &&
           !!data.teams.length && (

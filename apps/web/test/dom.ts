@@ -74,3 +74,27 @@ export function findLabeledControl<T extends HTMLElement>(
   }
   return nested as T
 }
+
+export function actions(host: HTMLElement) {
+  function button(name: string) {
+    const b = Array.from(
+      (host.querySelector("dialog[open]") ?? host).querySelectorAll("button"),
+    ).find(
+      (el) =>
+        !el.closest("[hidden]") &&
+        (el.getAttribute("aria-label") === name ||
+          el.textContent?.trim() === name),
+    )
+    expect(b, name).toBeDefined()
+    return b!
+  }
+  const press = async (name: string) => {
+    const b = await waitFor(() => {
+      const b = button(name)
+      expect(b.disabled).toBe(false)
+      return b
+    })
+    await act(async () => b.click())
+  }
+  return { button, press }
+}

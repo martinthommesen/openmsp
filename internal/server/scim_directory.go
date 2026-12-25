@@ -277,33 +277,30 @@ func (s *State) saveSCIMGroupLocked(ctx context.Context, rec scim.Identity, prev
 	if err != nil {
 		return rec, err
 	}
-	slug, alternative := rec.TeamSlugs()
 	var team *v1.Team
-	var taken, conflict bool
-	for _, other := range s.teams[tenant] {
-		switch {
-		case other.Id == rec.InternalEntityID:
-			team = other
-		case other.Slug == slug:
-			taken = true
-		case other.Slug == alternative:
-			conflict = true
+	if idx < 0 {
+		slug, alternative := rec.TeamSlugs()
+		if s.findTeamLocked(tenant, slug) != nil {
+			if s.findTeamLocked(tenant, alternative) != nil {
+				return scim.Identity{}, subject.ErrIdentityConflict
+			}
+			slug = alternative
 		}
-	}
-	if taken {
-		slug = alternative
-	}
-	if taken && conflict {
-		return scim.Identity{}, subject.ErrIdentityConflict
+		team = &v1.Team{Id: rec.InternalEntityID, TenantId: tenant, Slug: slug, CreatedAt: timestamppb.Now()}
+	} else {
+		team = s.findTeamLocked(tenant, rec.InternalEntityID)
+		if team == nil {
+			return scim.Identity{}, postgres.ErrVersionConflict
+		}
 	}
 	if err := s.syncTeamMembers(ctx, rec, previous); err != nil {
 		return rec, err
 	}
-	if team == nil {
-		team = &v1.Team{Id: rec.InternalEntityID, TenantId: tenant, CreatedAt: timestamppb.Now()}
+	if idx < 0 {
 		s.teams[tenant] = append(s.teams[tenant], team)
 	}
-	team.Slug, team.DisplayName = slug, rec.DisplayLabel
+	team.Version++
+	team.DisplayName = rec.DisplayLabel
 	s.commitIdentityLocked(rec, idx)
 	return rec, nil
 }
@@ -330,7 +327,13 @@ func (s *State) deleteSCIMGroup(ctx context.Context, sess postgres.SessionContex
 		if s.PGStore == nil {
 			s.scimExternalIds[tenant] = slices.DeleteFunc(s.scimExternalIds[tenant], func(r scim.Identity) bool { return r.ID == rec.ID })
 			s.scimGroupMappings[tenant] = slices.DeleteFunc(s.scimGroupMappings[tenant], func(m *v1.ScimGroupRoleMapping) bool { return m.GroupId == team })
-			if !retained {
+			if retained {
+				for _, row := range s.teams[tenant] {
+					if row.Id == team {
+						row.Version++
+					}
+				}
+			} else {
 				s.teams[tenant] = slices.DeleteFunc(s.teams[tenant], func(t *v1.Team) bool { return t.Id == team })
 			}
 		}

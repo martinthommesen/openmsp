@@ -955,6 +955,7 @@ message TriggerIncidentPageRequest {
   string summary = 6;
   string trigger_reason = 7;
   int64 expected_policy_version = 8;
+  int64 expected_team_version = 9;
 }
 
 message TriggerIncidentPageResponse {

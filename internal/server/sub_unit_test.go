@@ -50,7 +50,7 @@ func TestTicketAssignmentRemoval(t *testing.T) {
 				}
 				return r.Msg.WorkItem
 			}
-			if err = c.deleteTeam(t, assigned); err != nil {
+			if err = c.deleteTeam(t, assigned, 1); err != nil {
 				t.Fatal(err)
 			}
 			if wi := get(); wi.Version != 2 || wi.AssignedTeamId != "" || wi.SubUnitId != unit.Id || wi.TenantId != c.tenant {

@@ -165,3 +165,32 @@ func TestMaintenanceMigrationRequiresReviewOfRecurringOrUntargetedWindows(t *tes
 		t.Fatalf("reviewed window lost: count=%d err=%v", n, err)
 	}
 }
+
+func TestTeamMigrationRejectsAmbiguousRoutes(t *testing.T) {
+	ctx := t.Context()
+	conn := migrationTestConn(t)
+	defer conn.Close(ctx)
+	upgrade := tempTableUpgrade(t, schemas.PostgresTeamRevisions)
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE teams(tenant_id int,slug text, UNIQUE(tenant_id,slug));
+        INSERT INTO pg_temp.teams VALUES (1,' Ops '),(1,'ops'),(2,'OPS');`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err == nil || !strings.Contains(err.Error(), "duplicate team slugs") {
+		t.Fatalf("ambiguous routes: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `DELETE FROM pg_temp.teams WHERE slug='ops'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_temp.teams WHERE slug='ops' AND version=1`).Scan(&count); err != nil || count != 2 {
+		t.Fatalf("team revisions %d: %v", count, err)
+	}
+	for _, slug := range []string{"UPPER", "space here", "-ops", "ops-", "00000000-0000-0000-0000-000000000000", strings.Repeat("a", 64)} {
+		if _, err := conn.Exec(ctx, `INSERT INTO pg_temp.teams(tenant_id,slug) VALUES(3,$1)`, slug); err == nil || !strings.Contains(err.Error(), "teams_routing_key_check") {
+			t.Fatalf("bad slug %q: %v", slug, err)
+		}
+	}
+}

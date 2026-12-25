@@ -95,22 +95,26 @@ func (s *Store) SaveSCIMGroup(ctx context.Context, sess SessionContext, rec scim
 				return err
 			}
 		}
-		base, fallback := rec.TeamSlugs()
-		_, err := tx.Exec(ctx, `INSERT INTO public.teams(id,tenant_id,slug,display_name)
-            VALUES ($1,$2,
-              CASE WHEN EXISTS (SELECT 1 FROM public.teams WHERE tenant_id=$2 AND slug=$3 AND id<>$1)
-                   THEN $4 ELSE $3 END, $5)
-            ON CONFLICT (tenant_id,id) DO UPDATE SET slug=excluded.slug,display_name=excluded.display_name`,
-			rec.InternalEntityID, rec.TenantID, base, fallback, rec.DisplayLabel)
-		if err != nil {
-			return err
-		}
 		if rec.ID == "" {
+			base, fallback := rec.TeamSlugs()
+			if _, err := tx.Exec(ctx, `INSERT INTO public.teams(id,tenant_id,slug,display_name)
+                VALUES ($1,$2,CASE WHEN EXISTS(SELECT 1 FROM public.teams WHERE tenant_id=$2 AND slug=$3)
+                    THEN $4 ELSE $3 END,$5)`, rec.InternalEntityID, rec.TenantID, base, fallback, rec.DisplayLabel); err != nil {
+				return err
+			}
 			return tx.QueryRow(ctx, `INSERT INTO public.scim_external_identities
                    (tenant_id, resource_kind, scim_external_id, internal_entity_id, display_label, active, raw_groups_json)
                    VALUES ($1,'Group',$2,$3,$4,$5,$6)
                    RETURNING id::text,created_at,updated_at`,
 				rec.TenantID, rec.ScimExternalID, rec.InternalEntityID, rec.DisplayLabel, rec.Active, rec.MemberIDs).Scan(&rec.ID, &rec.CreatedAt, &rec.UpdatedAt)
+		}
+		// Directory display names may change without retargeting blueprint routes.
+		tag, err := tx.Exec(ctx, `UPDATE public.teams SET display_name=$3,version=version+1 WHERE tenant_id=$1 AND id=$2`, rec.TenantID, rec.InternalEntityID, rec.DisplayLabel)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrVersionConflict
 		}
 		err = tx.QueryRow(ctx, `UPDATE public.scim_external_identities SET scim_external_id=$4,
                 display_label=$5,active=$6,raw_groups_json=$7,updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
@@ -174,7 +178,7 @@ func (s *Store) DeleteSCIMGroup(ctx context.Context, sess SessionContext, rec sc
 		if err := lockDirectoryWriter(ctx, tx, tenant); err != nil {
 			return err
 		}
-		if err := tx.QueryRow(ctx, `SELECT id FROM public.teams WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenant, team).Scan(nil); err != nil {
+		if err := tx.QueryRow(ctx, `UPDATE public.teams SET version=version+1 WHERE tenant_id=$1 AND id=$2 RETURNING id`, tenant, team).Scan(nil); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `DELETE FROM public.scim_external_identities WHERE tenant_id=$1 AND internal_entity_id=$2

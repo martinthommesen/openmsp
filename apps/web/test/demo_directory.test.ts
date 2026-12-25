@@ -145,3 +145,71 @@ it("pages tenant grants and preserves a direct worker assignment until its own I
     })
   }
 })
+
+it("protects team routing, directory ownership and the reviewed destination in demo mode", async () => {
+  let persona = PERSONA_PRESETS[0]!
+  const { party, operations } = createDemoFallbackClients({
+    getCurrentPersona: () => persona,
+  })
+  const tenantId = DEMO_IDS.tenantFjordBank
+  const { teams } = await party.listTeams({ tenantId })
+  const managed = teams.find((t) => t.scimManaged)!
+  const remove = (teamId: string, expectedVersion = 1n) =>
+    party.deleteTeam({
+      tenantId,
+      teamId,
+      expectedVersion,
+      idempotencyKey: "remove-" + teamId,
+    })
+  await expect(remove(managed.id)).rejects.toMatchObject({
+    code: Code.FailedPrecondition,
+  })
+  const policy = (await operations.listEscalationPolicies({ tenantId }))
+    .policies[0]!
+  const original = teams.find((t) => t.id === policy.teamId)!
+  const key = {
+    tenantId,
+    teamId: original.id,
+    slug: original.slug,
+    expectedVersion: original.version,
+  }
+  const update = {
+    ...key,
+    idempotencyKey: "edit",
+    pagingWebhook: "https://pager.example.test/path",
+    pagingWebhookSecretRefUri: "openbao://tenants/" + tenantId + "/key",
+    displayName: "After hours",
+  }
+  const { team } = await party.upsertTeam(update)
+  expect(team?.version).toBe(2n)
+  expect((await party.upsertTeam(update)).team).toEqual(team)
+  await expect(
+    party.upsertTeam({ ...update, idempotencyKey: "another" }),
+  ).rejects.toMatchObject({ code: Code.Aborted })
+  await expect(remove(original.id)).rejects.toMatchObject({
+    code: Code.Aborted,
+  })
+  await expect(remove(original.id, 2n)).rejects.toMatchObject({
+    code: Code.FailedPrecondition,
+  })
+  await expect(
+    operations.triggerIncidentPage({
+      tenantId,
+      escalationPolicyId: policy.id,
+      idempotencyKey: "page",
+      expectedPolicyVersion: policy.version,
+      expectedTeamVersion: original.version,
+    }),
+  ).rejects.toMatchObject({ code: Code.Aborted })
+  persona = { ...persona, role: "client_it_staff", boundTenantId: tenantId }
+  const visible = (await party.listTeams({ tenantId })).teams.find(
+    (t) => t.id === original.id,
+  )!
+  expect(visible.pagingWebhookHost).toBe("pager.example.test")
+  expect(visible.pagingWebhook).toBe("")
+  expect(visible.pagingWebhookSecretRefUri).toBe("")
+  expect(visible.scimManaged).toBeUndefined()
+  await expect(party.upsertTeam(update)).rejects.toMatchObject({
+    code: Code.PermissionDenied,
+  })
+})

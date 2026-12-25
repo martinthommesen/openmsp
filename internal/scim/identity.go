@@ -38,11 +38,15 @@ func (i Identity) TeamSlugs() (string, string) {
 	// UUIDv7 identifiers issued together share a timestamp prefix.
 	suffix := strings.ReplaceAll(strings.ToLower(fallbackID), "-", "")
 	suffix = suffix[max(0, len(suffix)-12):]
-	if len(lower) < 3 {
+	lower = strings.TrimRight(lower[:min(len(lower), 56)], "-")
+	if len(lower) < 3 || id.IsUUID(lower) {
 		lower = "scim-grp-" + suffix
 	}
-	lower = strings.TrimRight(lower[:min(len(lower), 56)], "-")
-	return lower, strings.TrimRight(lower[:min(len(lower), 50)], "-") + "-" + suffix
+	alternative := strings.TrimRight(lower[:min(len(lower), 50)], "-") + "-" + suffix
+	if id.IsUUID(alternative) {
+		alternative = "scim-grp-" + suffix
+	}
+	return lower, alternative
 }
 
 // A user DELETE removes only the directory link. Erasure also works for

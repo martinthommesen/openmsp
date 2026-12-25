@@ -178,15 +178,29 @@ func TestPinnedCoverage(t *testing.T) {
 				if err := drop(); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 					t.Fatalf("schedule removed: %v", err)
 				}
-				if err := c.deleteTeam(t, leadTeam); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				if err := c.deleteTeam(t, leadTeam, 1); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 					t.Fatalf("lead team removed: %v", err)
 				}
 			}
 			mustRetain()
-			alert := &v1.TriggerIncidentPageRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), EscalationPolicyId: p.Id, ExpectedPolicyVersion: p.Version, Summary: "Service down"}
+			alert := &v1.TriggerIncidentPageRequest{TenantId: c.tenant, IdempotencyKey: id.NewV7(), EscalationPolicyId: p.Id, ExpectedTeamVersion: 1, ExpectedPolicyVersion: p.Version, Summary: "Service down"}
 			page := func(req *v1.TriggerIncidentPageRequest) (*connect.Response[v1.TriggerIncidentPageResponse], error) {
 				return c.cp.TriggerIncidentPage(ctx, v101AuthReq(req, c.token))
 			}
+			beforeEdit := proto.CloneOf(alert)
+			beforeEdit.ExpectedTeamVersion = 0
+			if _, err := page(beforeEdit); connect.CodeOf(err) != connect.CodeInvalidArgument {
+				t.Errorf("missing team review: %v", err)
+			}
+			tm, err := c.cp.UpsertTeam(ctx, v101AuthReq(&v1.UpsertTeamRequest{TenantId: c.tenant, TeamId: &sc.TeamId, Slug: "rotation-ops", DisplayName: "Updated", ExpectedVersion: alert.ExpectedTeamVersion, IdempotencyKey: id.NewV7()}, c.token))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := page(alert); connect.CodeOf(err) != connect.CodeAborted {
+				t.Fatalf("sent with stale team: %v", err)
+			}
+			alert.ExpectedTeamVersion = tm.Msg.Team.Version
+			alert.IdempotencyKey = id.NewV7()
 			sent, err := page(alert)
 			if err != nil || sent.Msg.Page.PinnedPolicyVersion != p.Version || sent.Msg.Page.CurrentResponderPseudonymId != sc.Layers[0].ParticipantPseudonymIds[0] {
 				t.Fatalf("incorrect page: %v %v", sent, err)
@@ -229,7 +243,7 @@ func TestPinnedCoverage(t *testing.T) {
 			if err := drop(); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.deleteTeam(t, leadTeam); err != nil {
+			if err := c.deleteTeam(t, leadTeam, 1); err != nil {
 				t.Fatal(err)
 			}
 			retire.IdempotencyKey = id.NewV7()
@@ -289,7 +303,7 @@ func TestLateAcknowledgementDoesNotReopenExhaustedPage(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := v101AuthReq(&v1.TriggerIncidentPageRequest{
-				TenantId: c.tenant, IdempotencyKey: id.NewV7(), EscalationPolicyId: p.Msg.Policy.Id, ExpectedPolicyVersion: 1, Summary: "Late response",
+				TenantId: c.tenant, IdempotencyKey: id.NewV7(), EscalationPolicyId: p.Msg.Policy.Id, ExpectedTeamVersion: 1, ExpectedPolicyVersion: 1, Summary: "Late response",
 			}, c.token)
 			sent, err := c.cp.TriggerIncidentPage(ctx, req)
 			if err != nil {

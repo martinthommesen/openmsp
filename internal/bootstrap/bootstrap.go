@@ -853,7 +853,17 @@ func seedProfileBaseline(ctx context.Context, opts Options, store *postgres.Stor
 		sess := adminSess
 		sess.WriteTenantID = tm.TenantId
 		if err := store.UpsertTeam(ctx, sess, tm); err != nil {
-			return Result{}, err
+			if !errors.Is(err, postgres.ErrTeamExists) {
+				return Result{}, err
+			}
+			// A resumed seed must never replace an operator's paging settings.
+			existing, findErr := store.FindTeam(ctx, sess, tm.TenantId, tm.Slug)
+			if findErr != nil {
+				return Result{}, findErr
+			}
+			if existing == nil || existing.Id != tm.Id {
+				return Result{}, fmt.Errorf("seed team %q: %w", tm.Slug, err)
+			}
 		}
 	}
 

@@ -1036,7 +1036,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 
 	// Trigger tenant-visible pages on Team A and Team B -> both deliver signed webhooks!
 	if _, err := opsLead.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polA.Msg.Policy.Version,
+		IdempotencyKey: id.NewV7(), ExpectedTeamVersion: 1, ExpectedPolicyVersion: polA.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polA.Msg.Policy.Id,
 		Summary:            "Tenant-Visible Page",
@@ -1044,7 +1044,7 @@ func TestRedTeamSCIMOIDCUnificationZitadelArrayAudOnCallIsolationAndMSPMetering(
 		t.Fatal(err)
 	}
 	if _, err := opsLead.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polB.Msg.Policy.Version,
+		IdempotencyKey: id.NewV7(), ExpectedTeamVersion: 1, ExpectedPolicyVersion: polB.Msg.Policy.Version,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polB.Msg.Policy.Id,
 		Summary:            "Tenant-Visible Page",
@@ -1313,11 +1313,11 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	// Simulate pager returning 503 on trigger (`K25`, `W32`) + manual double-click idempotency (`W27`)!
 	pagerReturn503.Store(true)
 	trig1, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		ExpectedPolicyVersion: polRes.Msg.Policy.Version,
-		IdempotencyKey:        "manual-page-w27-1",
-		TenantId:              id.DemoTenantFjordBankID,
-		EscalationPolicyId:    polID,
-		Summary:               "Manual P1 Outage",
+		ExpectedTeamVersion: 1, ExpectedPolicyVersion: polRes.Msg.Policy.Version,
+		IdempotencyKey:     "manual-page-w27-1",
+		TenantId:           id.DemoTenantFjordBankID,
+		EscalationPolicyId: polID,
+		Summary:            "Manual P1 Outage",
 	}))
 	if err != nil {
 		t.Fatalf("TriggerIncidentPage(1): %v", err)
@@ -1329,11 +1329,11 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 	// Duplicate manual click with same IdempotencyKey MUST replay exact page with zero second webhook!
 	attemptsAfterFirst := pagerAttempts.Load()
 	trig2, err := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		ExpectedPolicyVersion: polRes.Msg.Policy.Version,
-		IdempotencyKey:        "manual-page-w27-1",
-		TenantId:              id.DemoTenantFjordBankID,
-		EscalationPolicyId:    polID,
-		Summary:               "Manual P1 Outage",
+		ExpectedTeamVersion: 1, ExpectedPolicyVersion: polRes.Msg.Policy.Version,
+		IdempotencyKey:     "manual-page-w27-1",
+		TenantId:           id.DemoTenantFjordBankID,
+		EscalationPolicyId: polID,
+		Summary:            "Manual P1 Outage",
 	}))
 	if err != nil || trig2.Msg.Page.Id != pageID || pagerAttempts.Load() != attemptsAfterFirst {
 		t.Fatalf("W27: expected idempotent replay of manual TriggerIncidentPage, got err=%v id1=%s id2=%s attempts=%d/%d",
@@ -1555,7 +1555,7 @@ func TestOnCallHardeningFutureActivationOutboxCASPinningAndPolicyArchival(t *tes
 		}
 	}
 	if _, trigArchErr := opsClient.TriggerIncidentPage(ctx, connect.NewRequest(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version + 1,
+		IdempotencyKey: id.NewV7(), ExpectedTeamVersion: 1, ExpectedPolicyVersion: polRes.Msg.Policy.Version + 1,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polID,
 		Summary:            "Should fail on archived policy",

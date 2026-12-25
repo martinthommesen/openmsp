@@ -192,6 +192,7 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 	ctx context.Context,
 	sess SessionContext,
 	pg *v1.IncidentPage,
+	teamVersion int64,
 	walDispatchJSON []byte,
 	initialNotif *OnCallNotificationRecord,
 	auditIn *AuditAppendInput,
@@ -219,6 +220,24 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 		sealed       *audit.Entry
 	)
 	err = s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		// Lock the policy and destination through the page, notification and
+		// workflow write. An unchanged policy can still point at a new receiver.
+		var pinnedVer, currentTeam int64
+		var pinnedSteps []byte
+		var archivedAt *time.Time
+		if err := tx.QueryRow(ctx, `SELECT p.version,p.steps_json,p.archived_at,t.version
+            FROM public.escalation_policies p JOIN public.teams t
+              ON t.tenant_id=p.tenant_id AND t.id=p.team_id
+            WHERE p.tenant_id=$1 AND p.id=$2 AND t.id=$3 FOR SHARE OF p,t`,
+			pg.TenantId, pg.EscalationPolicyId, pg.TeamId).Scan(&pinnedVer, &pinnedSteps, &archivedAt, &currentTeam); err != nil {
+			return err
+		}
+		if archivedAt != nil {
+			return ErrPolicyArchived
+		}
+		if currentTeam != teamVersion || pg.PinnedPolicyVersion != pinnedVer {
+			return ErrVersionConflict
+		}
 		if id.IsUUID(strings.TrimSpace(pg.WorkItemId)) {
 			existing, qErr := scanIncidentPageFromScanner(tx.QueryRow(ctx, `
 				SELECT `+incidentPageSelectCols+`
@@ -238,28 +257,6 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 			if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
 				return qErr
 			}
-		}
-
-		// Pin immutable policy version & steps snapshot onto the page (`K27`), rejecting archived policies (`B27`).
-		var pinnedVer int64
-		var pinnedSteps []byte
-		var archivedAt *time.Time
-		if pErr := tx.QueryRow(ctx, `
-			SELECT version, steps_json, archived_at
-			  FROM public.escalation_policies
-			 WHERE tenant_id = $1::UUID AND id = $2::UUID FOR SHARE
-		`, pg.TenantId, pg.EscalationPolicyId).Scan(&pinnedVer, &pinnedSteps, &archivedAt); pErr != nil {
-			return pErr
-		}
-		if archivedAt != nil {
-			return ErrPolicyArchived
-		}
-		// The WAL input and the stored snapshot must describe the same revision.
-		if pg.PinnedPolicyVersion > 0 && pg.PinnedPolicyVersion != pinnedVer {
-			return ErrVersionConflict
-		}
-		if len(pinnedSteps) == 0 {
-			pinnedSteps = []byte("[]")
 		}
 
 		var trigAt, updAt time.Time

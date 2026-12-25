@@ -140,6 +140,9 @@ var PostgresRoleLabels string
 //go:embed postgres/046_meter_registered_keys.sql
 var PostgresMeterRegisteredKeys string
 
+//go:embed postgres/047_team_revisions.sql
+var PostgresTeamRevisions string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -206,5 +209,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "044_sla_revisions.sql", SQL: PostgresSLARevisions},
 		{Version: "045_role_labels.sql", SQL: PostgresRoleLabels},
 		{Version: "046_meter_registered_keys.sql", SQL: PostgresMeterRegisteredKeys},
+		{Version: "047_team_revisions.sql", SQL: PostgresTeamRevisions},
 	}
 }

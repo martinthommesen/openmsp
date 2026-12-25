@@ -23,35 +23,12 @@ import (
 )
 
 func (s *ControlPlaneServer) pagingTeam(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string) (*v1.Team, error) {
-	var teams []*v1.Team
-	if s.State.PGStore != nil {
-		var err error
-		teams, err = s.State.PGStore.ListTeamsByTenant(ctx, sess, tenantID)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		s.State.mu.RLock()
-		defer s.State.mu.RUnlock()
-		teams = s.State.teams[tenantID]
+	if db := s.State.PGStore; db != nil {
+		return db.FindTeam(ctx, sess, tenantID, teamID)
 	}
-	for _, team := range teams {
-		if team.TenantId == tenantID && team.Id == teamID {
-			return proto.Clone(team).(*v1.Team), nil
-		}
-	}
-	return nil, nil
-}
-
-func (s *ControlPlaneServer) lookupTeamPagingConfig(ctx context.Context, sess postgres.SessionContext, tenantID, teamID string) (string, string, error) {
-	team, err := s.pagingTeam(ctx, sess, tenantID, teamID)
-	if err != nil {
-		return "", "", err
-	}
-	if team == nil {
-		return "", "", errors.New("paging team not found in tenant")
-	}
-	return strings.TrimSpace(team.PagingWebhook), strings.TrimSpace(team.PagingWebhookSecretRefUri), nil
+	s.State.mu.RLock()
+	defer s.State.mu.RUnlock()
+	return proto.CloneOf(s.State.findTeamLocked(tenantID, teamID)), nil
 }
 
 // deriveTeamPagingWebhookSecret resolves either the team's explicit OpenBao KV v2
@@ -201,27 +178,34 @@ func (s *State) pagingSession(tenantID string) postgres.SessionContext {
 	return postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provider, AuthorizedTenantIDs: []string{tenantID}, WriteTenantID: tenantID}
 }
 
-func (s *ControlPlaneServer) notificationForPage(ctx context.Context, sess postgres.SessionContext, page *v1.IncidentPage, event, op string, now time.Time) (*postgres.OnCallNotificationRecord, error) {
+func (s *ControlPlaneServer) notificationForPage(ctx context.Context, sess postgres.SessionContext, page *v1.IncidentPage, event, op string, now time.Time) (*postgres.OnCallNotificationRecord, int64, error) {
+	team, err := s.pagingTeam(ctx, sess, page.TenantId, page.TeamId)
+	if err != nil {
+		return nil, 0, err
+	}
+	if team == nil {
+		return nil, 0, errors.New("paging team not found in tenant")
+	}
+	url := strings.TrimSpace(team.PagingWebhook)
+	if url == "" {
+		return nil, team.Version, nil
+	}
 	if page.Visibility == v1.VisibilityTier_VISIBILITY_TIER_MSP_INTERNAL {
 		_, rootInfraID := s.State.ProviderIDs()
 		if page.TenantId != rootInfraID {
-			return nil, nil
+			return nil, team.Version, nil
 		}
-	}
-	url, _, err := s.lookupTeamPagingConfig(ctx, sess, page.TenantId, page.TeamId)
-	if err != nil || url == "" {
-		return nil, err
 	}
 	body, err := buildPagingCloudEventEnvelope("io.openmsp.oncall.page."+event+".v1", op, page, now)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	return &postgres.OnCallNotificationRecord{
 		ID: id.NewV7(), TenantID: page.TenantId, PageID: page.Id, PageStatus: page.Status,
 		CycleIndex: page.CurrentCycle, StepNumber: page.CurrentStep, OperationID: op,
 		WebhookURL: url, PayloadJSON: body, Status: "PENDING",
 		NextAttemptAt: now, CreatedAt: now, UpdatedAt: now,
-	}, nil
+	}, team.Version, nil
 }
 
 // Call with the page lock held. The queue and the page transition become
@@ -356,7 +340,7 @@ func (s *ControlPlaneServer) deliverClaim(ctx context.Context, claim postgres.On
 	if teamID == "" {
 		return false, errors.New("paging event is missing the destination team")
 	}
-	url, secretRef, err := s.lookupTeamPagingConfig(ctx, s.State.pagingSession(claim.TenantID), claim.TenantID, teamID)
+	team, err := s.pagingTeam(ctx, s.State.pagingSession(claim.TenantID), claim.TenantID, teamID)
 	if err != nil {
 		return false, err
 	}
@@ -364,8 +348,8 @@ func (s *ControlPlaneServer) deliverClaim(ctx context.Context, claim postgres.On
 	defer cancel()
 	var code int32
 	reason := "paging destination changed"
-	if url == claim.WebhookURL {
-		code, reason, err = s.sendPagingWebhookSync(attemptCtx, claim, teamID, secretRef)
+	if team != nil && strings.TrimSpace(team.PagingWebhook) == claim.WebhookURL {
+		code, reason, err = s.sendPagingWebhookSync(attemptCtx, claim, teamID, strings.TrimSpace(team.PagingWebhookSecretRefUri))
 		if err != nil {
 			return false, err
 		}
@@ -401,7 +385,7 @@ func (s *ControlPlaneServer) deliverPageOperation(ctx context.Context, page *v1.
 
 func (s *ControlPlaneServer) queuePageStatus(ctx context.Context, sess postgres.SessionContext, page *v1.IncidentPage) error {
 	op := page.Id + ":" + page.Status
-	n, err := s.notificationForPage(ctx, sess, page, strings.ToLower(page.Status), op, time.Now().UTC())
+	n, _, err := s.notificationForPage(ctx, sess, page, strings.ToLower(page.Status), op, time.Now().UTC())
 	if err != nil || n == nil {
 		return err
 	}

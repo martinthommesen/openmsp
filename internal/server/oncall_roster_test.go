@@ -104,8 +104,8 @@ func TestOnCallDirectoryChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			page, err := c.cp.TriggerIncidentPage(ctx, v101AuthReq(&v1.TriggerIncidentPageRequest{
-				ExpectedPolicyVersion: policy.Msg.Policy.Version,
-				IdempotencyKey:        id.NewV7(), TenantId: c.tenant, EscalationPolicyId: policy.Msg.Policy.Id, Summary: "Failed switch",
+				ExpectedTeamVersion: 1, ExpectedPolicyVersion: policy.Msg.Policy.Version,
+				IdempotencyKey: id.NewV7(), TenantId: c.tenant, EscalationPolicyId: policy.Msg.Policy.Id, Summary: "Failed switch",
 			}, c.token))
 			if err != nil {
 				t.Fatal(err)

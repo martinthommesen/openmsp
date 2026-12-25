@@ -26,19 +26,6 @@ func (st *State) onCallCommandScope(ctx context.Context, h http.Header, tenant, 
 	return st.tenantScope(ctx, h, tenant, PermManageWorkItemOps, true)
 }
 
-func reviewedOnCallID(raw *string, expected int64) (string, error) {
-	if raw == nil && expected == 0 {
-		return "", nil
-	}
-	if raw != nil {
-		key := strings.ToLower(strings.TrimSpace(*raw))
-		if id.IsUUID(key) && expected > 0 {
-			return key, nil
-		}
-	}
-	return "", connect.NewError(connect.CodeInvalidArgument, errors.New("create without an ID or version, or provide the ID and current version to edit or remove"))
-}
-
 // PostgreSQL appends the audit within the command transaction. Memory callers
 // hold the state lock and apply their change only after the audit succeeds.
 func (st *State) onCallAudit(ctx context.Context, scope tenantScope, action, uri string, payload map[string]any) (*v1.AuditSeal, error) {
@@ -50,10 +37,6 @@ func (st *State) onCallAudit(ctx context.Context, scope tenantScope, action, uri
 		return nil, errors.New("could not record the on-call change")
 	}
 	return seal, nil
-}
-
-func (st *State) onCallTeamLocked(tenant, team string) bool {
-	return slices.ContainsFunc(st.teams[tenant], func(row *v1.Team) bool { return row.Id == team })
 }
 
 func (st *State) pagingReferencesLocked(tenant, kind, target string) bool {
@@ -85,7 +68,7 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 	if err != nil {
 		return nil, err
 	}
-	key, err := reviewedOnCallID(m.ScheduleId, m.ExpectedVersion)
+	key, err := reviewedResourceID(m.ScheduleId, m.ExpectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +97,7 @@ func (s *ControlPlaneServer) UpsertOnCallSchedule(ctx context.Context, req *conn
 			if err := st.checkDirectoryLocked(tenant); err != nil {
 				return nil, err
 			}
-			if !st.onCallTeamLocked(tenant, team) {
+			if st.findTeamLocked(tenant, team) == nil {
 				return nil, oncall.ErrTarget
 			}
 			if key != "" {
@@ -161,7 +144,7 @@ func (s *ControlPlaneServer) DeleteOnCallSchedule(ctx context.Context, req *conn
 	if err != nil {
 		return nil, err
 	}
-	key, err := reviewedOnCallID(&m.ScheduleId, m.ExpectedVersion)
+	key, err := reviewedResourceID(&m.ScheduleId, m.ExpectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +190,7 @@ func (s *ControlPlaneServer) CreateOnCallOverride(ctx context.Context, req *conn
 	if err != nil {
 		return nil, err
 	}
-	key, err := reviewedOnCallID(&m.ScheduleId, m.ExpectedScheduleVersion)
+	key, err := reviewedResourceID(&m.ScheduleId, m.ExpectedScheduleVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +248,7 @@ func (s *ControlPlaneServer) DeleteOnCallOverride(ctx context.Context, req *conn
 	if err != nil {
 		return nil, err
 	}
-	key, err := reviewedOnCallID(&m.OverrideId, m.ExpectedScheduleVersion)
+	key, err := reviewedResourceID(&m.OverrideId, m.ExpectedScheduleVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -310,13 +293,13 @@ func (st *State) checkPolicyLocked(p *v1.EscalationPolicy) (int, error) {
 	if err := st.checkDirectoryLocked(tenant); err != nil {
 		return -1, err
 	}
-	if !st.onCallTeamLocked(tenant, p.TeamId) {
+	if st.findTeamLocked(tenant, p.TeamId) == nil {
 		return -1, oncall.ErrTarget
 	}
 	for _, step := range p.Steps {
 		switch step.TargetKind {
 		case "team_lead":
-			if !st.onCallTeamLocked(tenant, step.TargetId) {
+			if st.findTeamLocked(tenant, step.TargetId) == nil {
 				return -1, oncall.ErrTarget
 			}
 		case "schedule":
@@ -353,7 +336,7 @@ func (s *ControlPlaneServer) UpsertEscalationPolicy(ctx context.Context, req *co
 	if err != nil {
 		return nil, err
 	}
-	key, err := reviewedOnCallID(m.PolicyId, m.ExpectedVersion)
+	key, err := reviewedResourceID(m.PolicyId, m.ExpectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +402,7 @@ func (s *ControlPlaneServer) DeleteEscalationPolicy(ctx context.Context, req *co
 	if err != nil {
 		return nil, err
 	}
-	key, err := reviewedOnCallID(&m.PolicyId, m.ExpectedVersion)
+	key, err := reviewedResourceID(&m.PolicyId, m.ExpectedVersion)
 	if err != nil {
 		return nil, err
 	}

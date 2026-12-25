@@ -16,78 +16,109 @@ import (
 
 var (
 	ErrPartyRoleExists = errors.New("this subject already has the selected direct role")
+	ErrTeamExists      = errors.New("a team already uses this routing slug")
+	ErrTeamSlug        = errors.New("a team routing slug cannot change")
 	ErrManagedTeam     = errors.New("this team is managed by the SCIM directory")
 	ErrTeamReferenced  = errors.New("the team is referenced by paging configuration or incident history")
 	ErrInactiveSubject = errors.New("cannot grant access to a disabled or erased subject")
 )
 
 func (s *Store) UpsertTeam(ctx context.Context, sess SessionContext, tm *v1.Team) error {
-	if tm.Id == "" || !id.IsUUID(tm.Id) {
+	if tm.Id == "" && tm.Version == 0 {
 		tm.Id = id.NewV7()
 	}
-	var createdAt time.Time
+	var created time.Time
+	var version int64
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		if err := lockDirectoryWriter(ctx, tx, tm.TenantId); err != nil {
 			return err
 		}
-		err := tx.QueryRow(ctx, `
-			INSERT INTO public.teams (id, tenant_id, slug, display_name, paging_webhook, paging_webhook_secret_ref_uri)
-			VALUES ($1::UUID, $2::UUID, $3, $4, $5, $6)
-			ON CONFLICT (tenant_id, slug) DO UPDATE
-			   SET display_name = EXCLUDED.display_name,
-			       paging_webhook = EXCLUDED.paging_webhook,
-			       paging_webhook_secret_ref_uri = EXCLUDED.paging_webhook_secret_ref_uri
-			RETURNING id::TEXT, created_at
-		`,
-			tm.Id,
-			tm.TenantId,
-			tm.Slug,
-			tm.DisplayName,
-			nullableString(tm.PagingWebhook),
-			nullableString(tm.PagingWebhookSecretRefUri),
-		).Scan(&tm.Id, &createdAt)
+		webhook, ref := nullableString(tm.PagingWebhook), nullableString(tm.PagingWebhookSecretRefUri)
+		if tm.Version == 0 {
+			err := tx.QueryRow(ctx, `INSERT INTO public.teams
+                (id,tenant_id,slug,display_name,paging_webhook,paging_webhook_secret_ref_uri)
+                VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (tenant_id,slug) DO NOTHING
+                RETURNING created_at,version`,
+				tm.Id, tm.TenantId, tm.Slug, tm.DisplayName, webhook, ref).Scan(&created, &version)
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			var existing string
+			if err := tx.QueryRow(ctx, `SELECT id::text FROM public.teams WHERE tenant_id=$1 AND slug=$2 FOR UPDATE`, tm.TenantId, tm.Slug).Scan(&existing); err != nil {
+				return err
+			}
+			if err := checkManualTeam(ctx, tx, tm.TenantId, existing); err != nil {
+				return err
+			}
+			return ErrTeamExists
+		}
+		slug, current, err := lockManualTeam(ctx, tx, tm.TenantId, tm.Id)
 		if err != nil {
 			return err
 		}
-		return checkManualTeam(ctx, tx, tm.TenantId, tm.Id)
+		if current != tm.Version {
+			return ErrVersionConflict
+		}
+		if slug != tm.Slug {
+			return ErrTeamSlug
+		}
+		return tx.QueryRow(ctx, `UPDATE public.teams SET display_name=$3, paging_webhook=$4,
+            paging_webhook_secret_ref_uri=$5, version=version+1
+            WHERE tenant_id=$1 AND id=$2 RETURNING created_at,version`,
+			tm.TenantId, tm.Id, tm.DisplayName, webhook, ref).Scan(&created, &version)
 	})
 	if err == nil {
-		tm.CreatedAt = timestamppb.New(createdAt)
+		tm.CreatedAt = timestamppb.New(created)
+		tm.Version = version
 	}
 	return err
 }
 
-func (s *Store) ListTeams(ctx context.Context, sess SessionContext) ([]*v1.Team, error) {
-	return s.ListTeamsByTenant(ctx, sess, "")
+const teamQuery = `SELECT id::text,tenant_id::text,slug,display_name,
+       COALESCE(paging_webhook,''), COALESCE(paging_webhook_secret_ref_uri,''),created_at,version,
+       EXISTS(SELECT 1 FROM public.scim_external_identities g
+               WHERE g.tenant_id=t.tenant_id AND g.internal_entity_id=t.id AND g.resource_kind='Group')
+    FROM public.teams t `
+
+func scanTeam(row pgx.Row) (*v1.Team, error) {
+	var tm v1.Team
+	var created time.Time
+	if err := row.Scan(&tm.Id, &tm.TenantId, &tm.Slug, &tm.DisplayName, &tm.PagingWebhook,
+		&tm.PagingWebhookSecretRefUri, &created, &tm.Version, &tm.ScimManaged); err != nil {
+		return nil, err
+	}
+	tm.CreatedAt = timestamppb.New(created)
+	return &tm, nil
+}
+
+// A routing key can never be a UUID. Both lookups use tenant-local indexes.
+func (s *Store) FindTeam(ctx context.Context, sess SessionContext, tenant, ref string) (*v1.Team, error) {
+	var tm *v1.Team
+	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
+		query := teamQuery + `WHERE tenant_id=$1 AND slug=$2`
+		if id.IsUUID(ref) {
+			query = teamQuery + `WHERE tenant_id=$1 AND id=$2`
+		}
+		var err error
+		tm, err = scanTeam(tx.QueryRow(ctx, query, tenant, ref))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	})
+	return tm, err
 }
 
 func (s *Store) ListTeamsByTenant(ctx context.Context, sess SessionContext, tenantID string) ([]*v1.Team, error) {
 	var out []*v1.Team
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT, tenant_id::TEXT, slug, display_name,
-			       COALESCE(paging_webhook, ''), COALESCE(paging_webhook_secret_ref_uri, ''), created_at
-			  FROM public.teams
-			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			 ORDER BY slug ASC
-		`, strings.TrimSpace(tenantID))
+		rows, err := tx.Query(ctx, teamQuery+`WHERE tenant_id=$1
+            ORDER BY slug COLLATE "C"`, tenantID)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var tm v1.Team
-			var createdAt time.Time
-			if err := rows.Scan(
-				&tm.Id, &tm.TenantId, &tm.Slug, &tm.DisplayName,
-				&tm.PagingWebhook, &tm.PagingWebhookSecretRefUri, &createdAt,
-			); err != nil {
-				return err
-			}
-			tm.CreatedAt = timestamppb.New(createdAt)
-			out = append(out, &tm)
-		}
-		return rows.Err()
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (*v1.Team, error) { return scanTeam(row) })
+		return err
 	})
 	return out, err
 }
@@ -106,21 +137,26 @@ func checkManualTeam(ctx context.Context, tx pgx.Tx, tenant, team string) error 
 	return nil
 }
 
-func lockManualTeam(ctx context.Context, tx pgx.Tx, tenant, team string) error {
-	var found bool
-	if err := tx.QueryRow(ctx, `SELECT true FROM public.teams WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenant, team).Scan(&found); err != nil {
-		return err
+func lockManualTeam(ctx context.Context, tx pgx.Tx, tenant, team string) (string, int64, error) {
+	var slug string
+	var version int64
+	if err := tx.QueryRow(ctx, `SELECT slug,version FROM public.teams WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenant, team).Scan(&slug, &version); err != nil {
+		return "", 0, err
 	}
-	return checkManualTeam(ctx, tx, tenant, team)
+	return slug, version, checkManualTeam(ctx, tx, tenant, team)
 }
 
-func (s *Store) DeleteTeam(ctx context.Context, sess SessionContext, tenant, team string) error {
+func (s *Store) DeleteTeam(ctx context.Context, sess SessionContext, tenant, team string, expected int64) error {
 	return s.WithTx(ctx, sess, func(tx pgx.Tx) error {
 		if err := lockDirectoryWriter(ctx, tx, tenant); err != nil {
 			return err
 		}
-		if err := lockManualTeam(ctx, tx, tenant, team); err != nil {
+		_, version, err := lockManualTeam(ctx, tx, tenant, team)
+		if err != nil {
 			return err
+		}
+		if version != expected {
+			return ErrVersionConflict
 		}
 		used, err := pagingReferences(ctx, tx, tenant, "team_lead", team)
 		if err != nil {
@@ -178,7 +214,8 @@ func (s *Store) LockTeamMemberChange(ctx context.Context, sess SessionContext, t
 				return err
 			}
 		}
-		return lockManualTeam(ctx, tx, tenant, team)
+		_, _, err := lockManualTeam(ctx, tx, tenant, team)
+		return err
 	})
 }
 
@@ -359,7 +396,7 @@ func (s *Store) ListSubUnits(ctx context.Context, sess SessionContext, tenantID 
 			SELECT id::TEXT, tenant_id::TEXT, slug, name, unit_kind, created_at
 			  FROM public.sub_units
 			 WHERE ($1::TEXT = '' OR tenant_id = NULLIF($1::TEXT, '')::UUID)
-			 ORDER BY slug ASC
+			 ORDER BY slug COLLATE "C", id
 		`, strings.TrimSpace(tenantID))
 		if err != nil {
 			return err

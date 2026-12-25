@@ -1,11 +1,11 @@
-import { InlineAlert, TabBar, TabPanel } from "@openmsp/ui"
+import { Button, InlineAlert, TabBar, TabPanel } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useId, useState } from "react"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import {
-  TenantWorkspace,
+  TabbedTenantWorkspace,
   WorkspaceHeading,
-  type TenantScope,
+  type TenantTabProps,
   useTenantSwitch,
   useDraft,
 } from "../components/TenantWorkspace"
@@ -14,22 +14,28 @@ import { ReadState } from "../components/oncall/Controls"
 import { Coverage } from "../components/oncall/Coverage"
 import { IncidentDesk } from "../components/oncall/IncidentDesk"
 import { Policies } from "../components/oncall/Policies"
+import { Teams } from "../components/oncall/Teams"
 import { useOnCall } from "../components/oncall/useOnCall"
 
-type OnCallTab = "pages" | "schedules" | "policies"
+type OnCallTab = "pages" | "schedules" | "policies" | "teams"
 
 export function OnCallWorkspace() {
   return (
-    <TenantWorkspace>
-      {(scope) => <OnCallEditor scope={scope} />}
-    </TenantWorkspace>
+    <TabbedTenantWorkspace<OnCallTab>
+      initialTab="pages"
+      editor={OnCallEditor}
+    />
   )
 }
 
-function OnCallEditor({ scope }: { scope: TenantScope }) {
+function OnCallEditor({
+  scope,
+  activeTab: active,
+  setActiveTab: select,
+}: TenantTabProps<OnCallTab>) {
   const data = useOnCall(scope.activeTenantId)
   const prefix = useId()
-  const [active, select] = useState<OnCallTab>("pages")
+  const team = useDraft()
   const page = useDraft()
   const schedule = useDraft()
   const policy = useDraft()
@@ -40,7 +46,7 @@ function OnCallEditor({ scope }: { scope: TenantScope }) {
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
     useTenantSwitch(
       scope,
-      page.dirty || schedule.dirty || policy.dirty,
+      page.dirty || schedule.dirty || policy.dirty || team.dirty,
       "On-Call",
     )
   return (
@@ -61,7 +67,9 @@ function OnCallEditor({ scope }: { scope: TenantScope }) {
         {data.tenant ? (
           <>
             <ReadState name="Teams" read={data.teamList} />
-            <ReadState name="Responders" read={data.roleList} />
+            {active !== "teams" && (
+              <ReadState name="Responders" read={data.roleList} />
+            )}
           </>
         ) : (
           <InlineAlert
@@ -92,8 +100,34 @@ function OnCallEditor({ scope }: { scope: TenantScope }) {
               label: "Escalation Policies",
               count: data.policyList.data?.length,
             },
+            { id: "teams", label: "Teams", count: data.teamList.data?.length },
           ]}
         />
+        {active !== "teams" &&
+          data.teamList.isSuccess &&
+          !data.teams.length && (
+            <div {...stylex.props(ui.rowBetween)}>
+              <p {...stylex.props(ui.description)}>
+                {data.canManageTeams
+                  ? "Add a team for " +
+                    data.tenantName +
+                    " before setting up rotations or paging."
+                  : "Ask a tenant administrator to add a team for " +
+                    data.tenantName +
+                    "."}
+              </p>
+              {data.canManageTeams && (
+                <Button
+                  onClick={() => {
+                    select("teams")
+                    document.getElementById(prefix + "-tab-teams")?.focus()
+                  }}
+                >
+                  Set up a team
+                </Button>
+              )}
+            </div>
+          )}
         <TabPanel idPrefix={prefix} tabId="pages" activeTab={active}>
           {data.tenant && <IncidentDesk data={data} draft={page} />}
         </TabPanel>
@@ -104,6 +138,9 @@ function OnCallEditor({ scope }: { scope: TenantScope }) {
           {data.tenant && <Policies data={data} draft={policy} />}
         </TabPanel>
         {switchDialog}
+        <TabPanel idPrefix={prefix} tabId="teams" activeTab={active}>
+          {data.tenant && <Teams data={data} draft={team} />}
+        </TabPanel>
       </main>
     </div>
   )

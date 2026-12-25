@@ -41,6 +41,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	caller CallerPrincipal,
 	tenantID string,
 	pol *v1.EscalationPolicy,
+	expectedTeam int64,
 	workItemID string,
 	alarmID string,
 	visibility v1.VisibilityTier,
@@ -120,9 +121,12 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	}
 
 	initialOpID := buildOnCallOperationID(page.Id, 0, firstStepNum, false)
-	initialNotif, err := s.notificationForPage(ctx, sess, page, "triggered", initialOpID, now)
+	initialNotif, teamVersion, err := s.notificationForPage(ctx, sess, page, "triggered", initialOpID, now)
 	if err != nil {
 		return nil, nil, err
+	}
+	if expectedTeam > 0 && teamVersion != expectedTeam {
+		return nil, nil, postgres.ErrVersionConflict
 	}
 	page.DeliveryStatus = "SKIPPED"
 	if initialNotif != nil {
@@ -137,6 +141,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	auditPayload := map[string]any{
 		"policy_id":             pol.Id,
 		"pinned_policy_version": pinnedPolicyVer,
+		"team_version":          teamVersion,
 		"team_id":               pol.TeamId,
 		"work_item_id":          page.WorkItemId,
 		"responder":             page.CurrentResponderPseudonymId,
@@ -149,7 +154,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 	var seal *v1.AuditSeal
 	if s.State.PGStore != nil {
 		auditIn := s.State.BuildAuditInput(tenantID, caller, "oncall.page_triggered", "openmsp://incident_page/"+page.Id, auditPayload)
-		stored, deduped, sealedEntry, uErr := s.State.PGStore.TriggerIncidentPageAtomicWithNotification(ctx, sess, page, walBytes, initialNotif, &auditIn)
+		stored, deduped, sealedEntry, uErr := s.State.PGStore.TriggerIncidentPageAtomicWithNotification(ctx, sess, page, teamVersion, walBytes, initialNotif, &auditIn)
 		if uErr != nil {
 			return nil, nil, uErr
 		}
@@ -162,7 +167,7 @@ func (s *ControlPlaneServer) triggerIncidentPageInternal(
 		}
 	} else {
 		s.State.mu.Lock()
-		if !slices.ContainsFunc(s.State.escalationPolicies[tenantID], func(current *v1.EscalationPolicy) bool {
+		if s.State.findTeamLocked(tenantID, pol.TeamId).GetVersion() != teamVersion || !slices.ContainsFunc(s.State.escalationPolicies[tenantID], func(current *v1.EscalationPolicy) bool {
 			return current.Id == pol.Id && current.ArchivedAt == nil && current.Version == pol.Version
 		}) {
 			s.State.mu.Unlock()
@@ -206,7 +211,10 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 	if err != nil {
 		return nil, err
 	}
-	polID, err := reviewedOnCallID(&m.EscalationPolicyId, m.ExpectedPolicyVersion)
+	if m.ExpectedTeamVersion <= 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("review the paging destination and supply the current team version"))
+	}
+	polID, err := reviewedResourceID(&m.EscalationPolicyId, m.ExpectedPolicyVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -286,6 +294,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 			caller,
 			tenantID,
 			pol,
+			m.ExpectedTeamVersion,
 			workItemID,
 			alarmID,
 			pageVisibility,
@@ -638,7 +647,7 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 			}
 		}
 		in.NextResponderID = preview.CurrentResponderPseudonymId
-		in.Notification, err = s.notificationForPage(ctx, sess, preview, event, op, at)
+		in.Notification, _, err = s.notificationForPage(ctx, sess, preview, event, op, at)
 		if err == nil {
 			result, err = s.State.advancePage(ctx, sess, in, caller, "oncall.page_"+event, map[string]any{
 				"status": preview.Status, "step": req.StepNumber, "responder": in.NextResponderID,

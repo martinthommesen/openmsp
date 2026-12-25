@@ -430,7 +430,7 @@ func TestLiveFiveServiceStackIntegration(t *testing.T) {
 	if _, _, err := pgStore.CreateWorkItemAtomic(ctx, b05Sess, postgres.CreateWorkItemAtomicInput{WorkItem: b05WI, EmitWAL: false}); err != nil {
 		t.Fatalf("B05 insert assigned work item: %v", err)
 	}
-	if err := pgStore.DeleteTeam(ctx, b05Sess, id.DemoTenantFjordBankID, b05Team.Id); err != nil {
+	if err := pgStore.DeleteTeam(ctx, b05Sess, id.DemoTenantFjordBankID, b05Team.Id, b05Team.Version); err != nil {
 		t.Fatalf("B05 VIOLATION: deleting assigned team failed (expected PG15 column-scoped ON DELETE SET NULL): %v", err)
 	}
 	b05After, err := pgStore.GetWorkItem(ctx, b05Sess, id.DemoTenantFjordBankID, b05WI.Id)

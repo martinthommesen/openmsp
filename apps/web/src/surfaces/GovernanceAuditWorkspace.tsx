@@ -1,4 +1,4 @@
-import { isMspRole } from "../runtime/persona"
+import { isMspRole, canManageDirectory } from "../runtime/persona"
 import { type GetMerkleProofResponse } from "@openmsp/rpc-contracts"
 import {
   Button,
@@ -112,7 +112,7 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
   } | null>(null)
 
   const isMsp = isMspRole(persona.role)
-  const canManageDirectory = isMsp || persona.role === "client_admin"
+  const manageDirectory = canManageDirectory(persona.role)
 
   const auditRangeKey =
     auditRangeMode === "latest"
@@ -217,7 +217,7 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
       label: "Usage & SLA Metering (TMF635)",
       count: usage.total,
     },
-    ...(canManageDirectory
+    ...(manageDirectory
       ? [
           {
             id: "access" as const,
@@ -720,7 +720,7 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
           />
         </TabPanel>
 
-        {canManageDirectory && (
+        {manageDirectory && (
           <TabPanel
             idPrefix={tabPrefix}
             tabId="access"
@@ -737,7 +737,7 @@ function GovernanceAuditEditor(props: TenantTabProps<GovernanceTab>) {
           </TabPanel>
         )}
 
-        {canManageDirectory ? (
+        {manageDirectory ? (
           <TabPanel idPrefix={tabPrefix} tabId="scim" activeTab={safeActiveTab}>
             <div {...stylex.props(ui.columns)}>
               {safeActiveTab === "scim" && activeTenantId && (

@@ -30,36 +30,24 @@ func validWorkSeverity(severity v1.SeverityLevel) bool {
 // The caller holds the state lock in memory. An empty reference explicitly
 // clears an assignment. A reference that failed to resolve must not clear it.
 func (s *State) workItemTeam(ctx context.Context, sess postgres.SessionContext, tenant, ref string) (string, error) {
-	ref = strings.TrimSpace(ref)
+	ref = strings.ToLower(strings.TrimSpace(ref))
 	if ref == "" {
 		return "", nil
 	}
-	var teams []*v1.Team
+	var team *v1.Team
 	if s.PGStore == nil {
-		teams = s.teams[tenant]
+		team = s.findTeamLocked(tenant, ref)
 	} else {
 		var err error
-		teams, err = s.PGStore.ListTeamsByTenant(ctx, sess, tenant)
+		team, err = s.PGStore.FindTeam(ctx, sess, tenant, ref)
 		if err != nil {
 			return "", mapStoreErrorToConnect(err)
 		}
 	}
-	var match string
-	for _, tm := range teams {
-		if strings.EqualFold(tm.Id, ref) {
-			return tm.Id, nil
-		}
-		if strings.EqualFold(tm.Slug, ref) {
-			if match != "" && match != tm.Id {
-				return "", invalidWorkItem("ambiguous team slug, use the team ID")
-			}
-			match = tm.Id
-		}
-	}
-	if match == "" {
+	if team == nil {
 		return "", invalidWorkItem("team not found in this tenant")
 	}
-	return match, nil
+	return team.Id, nil
 }
 
 func (s *State) workItemUnit(ctx context.Context, sess postgres.SessionContext, tenant, raw string) (string, error) {

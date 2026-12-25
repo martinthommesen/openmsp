@@ -1366,7 +1366,7 @@ func TestV101Regression_B24_B25_B26_B27_B33_K25_K26_K27_OnCallMeteringAndSwarm(t
 	}
 	orphanChildID := orphanChildWI.Msg.WorkItem.Id
 	orphanPageRes, err := ops.TriggerIncidentPage(ctx, v101AuthReq(&v1.TriggerIncidentPageRequest{
-		IdempotencyKey: id.NewV7(), ExpectedPolicyVersion: polRes.Msg.Policy.Version + 1,
+		IdempotencyKey: id.NewV7(), ExpectedTeamVersion: 1, ExpectedPolicyVersion: polRes.Msg.Policy.Version + 1,
 		TenantId:           id.DemoTenantFjordBankID,
 		EscalationPolicyId: polID,
 		WorkItemId:         orphanChildID,

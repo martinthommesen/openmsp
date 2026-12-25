@@ -211,7 +211,27 @@ export function demoOnCall(
     localOnCallSchedules[localOnCallSchedules.indexOf(sc)] = next
     return next.version
   }
-  return {
+  function targeted(kind: "team_lead" | "schedule", id: string) {
+    const references = (steps: EscalationPolicy["steps"]) =>
+      steps.some((s) => s.targetKind === kind && s.targetId === id)
+    return (
+      localEscalationPolicies.some(
+        (p) => !p.archivedAt && references(p.steps),
+      ) ||
+      localIncidentPages.some(
+        (p) => current(p) && references(pins.get(p.id) ?? []),
+      )
+    )
+  }
+  function usesTeam(id: string) {
+    return (
+      targeted("team_lead", id) ||
+      localOnCallSchedules.some((s) => s.teamId === id) ||
+      localEscalationPolicies.some((p) => p.teamId === id) ||
+      localIncidentPages.some((p) => p.teamId === id)
+    )
+  }
+  const operations = {
     listOnCallSchedules(req) {
       access(req.tenantId)
       return {
@@ -274,16 +294,9 @@ export function demoOnCall(
       access(req.tenantId)
       return command(req, () => {
         const sc = rotation(req.tenantId, req.scheduleId, req.expectedVersion)
-        const references = (steps: EscalationPolicy["steps"]) =>
-          steps.some((s) => s.targetKind === "schedule" && s.targetId === sc.id)
         if (
           localOnCallOverrides.some((o) => o.scheduleId === sc.id) ||
-          localEscalationPolicies.some(
-            (p) => !p.archivedAt && references(p.steps),
-          ) ||
-          localIncidentPages.some(
-            (p) => current(p) && references(pins.get(p.id) ?? []),
-          )
+          targeted("schedule", sc.id)
         )
           used()
         localOnCallSchedules.splice(localOnCallSchedules.indexOf(sc), 1)
@@ -512,7 +525,19 @@ export function demoOnCall(
             p.id === req.escalationPolicyId &&
             !p.archivedAt,
         )
-        if (!p || p.version !== req.expectedPolicyVersion) stale()
+        if (req.expectedTeamVersion <= 0n)
+          invalid("Review the paging destination.")
+        if (
+          !p ||
+          p.version !== req.expectedPolicyVersion ||
+          !teams.some(
+            (t) =>
+              t.id === p.teamId &&
+              t.tenantId === req.tenantId &&
+              t.version === req.expectedTeamVersion,
+          )
+        )
+          stale()
         const existing =
           req.workItemId &&
           localIncidentPages.find(
@@ -609,4 +634,5 @@ export function demoOnCall(
       })
     },
   } satisfies Partial<ServiceImpl<typeof OperationsService>>
+  return { operations, usesTeam }
 }

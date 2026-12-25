@@ -1,4 +1,5 @@
 import { bankingPolicyID, demoSla } from "./demo_sla"
+import { initialTeams, demoTeams } from "./demo_teams"
 import { demoOnCall } from "./demo_oncall"
 import { demoDirectory } from "./demo_directory"
 import { demoKnowledge } from "./demo_knowledge"
@@ -53,7 +54,6 @@ import {
   SeverityLevel,
   SlaTimerSnapshotSchema,
   SyncService,
-  type Team,
   TenantStatus,
   type TenantUsageStatement,
   TopologyService,
@@ -552,35 +552,6 @@ export const createDemoFallbackClients = (
         "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
     },
   ]
-  const localTeams: Array<Team> = [
-    {
-      $typeName: "openmsp.v1.Team",
-      id: DEMO_IDS.teamSrePayments,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      slug: "sre-payments",
-      displayName: "Payments Reliability Squad",
-      pagingWebhook: "",
-      pagingWebhookSecretRefUri: "",
-    },
-    {
-      $typeName: "openmsp.v1.Team",
-      id: DEMO_IDS.teamFjordPlatform,
-      tenantId: DEMO_IDS.tenantFjordBank,
-      slug: "platform-k8s",
-      displayName: "Kubernetes Platform Engineering",
-      pagingWebhook: "",
-      pagingWebhookSecretRefUri: "",
-    },
-    {
-      $typeName: "openmsp.v1.Team",
-      id: DEMO_IDS.teamPlatformK8s,
-      tenantId: DEMO_IDS.tenantOsloLogistics,
-      slug: "platform-k8s",
-      displayName: "Oslo Platform Kubernetes Squad",
-      pagingWebhook: "",
-      pagingWebhookSecretRefUri: "",
-    },
-  ]
   const issuedStatements = new Map<string, TenantUsageStatement>()
   const statementDates = (period: string, generatedAt: Date) => {
     const start = new Date(period + "-01T00:00:00Z")
@@ -662,6 +633,30 @@ export const createDemoFallbackClients = (
     hooks.getCurrentPersona,
     (tenant) => activeOrganizations([tenant]).some((org) => org.id === tenant),
     demoCommand,
+  )
+
+  const localTeams = initialTeams(directory.groups)
+  const onCall = demoOnCall(
+    hooks.getCurrentPersona,
+    localTeams,
+    visibleCollections,
+    demoCommand,
+    directory.erased,
+  )
+  const teamService = demoTeams(
+    localTeams,
+    roleFor,
+    demoCommand,
+    onCall.usesTeam,
+    (team) => {
+      for (const [id, row] of localWorkItems)
+        if (row.tenantId === team.tenantId && row.assignedTeamId === team.id)
+          localWorkItems.set(id, {
+            ...row,
+            assignedTeamId: "",
+            version: row.version + 1n,
+          })
+    },
   )
 
   const toWorkItemProto = (row: DemoWorkItem) =>
@@ -774,11 +769,7 @@ export const createDemoFallbackClients = (
         }
       },
       ...directory.party,
-      listTeams: (req) => ({
-        teams: localTeams.filter(
-          (t) => !req.tenantId || t.tenantId === req.tenantId,
-        ),
-      }),
+      ...teamService,
     })
 
     service(TopologyService, demoTopology(
@@ -917,13 +908,7 @@ export const createDemoFallbackClients = (
         demoCommand,
         directory.erased,
       ),
-      ...demoOnCall(
-        hooks.getCurrentPersona,
-        localTeams,
-        visibleCollections,
-        demoCommand,
-        directory.erased,
-      ),
+      ...onCall.operations,
     })
 
     service(CatalogService, {

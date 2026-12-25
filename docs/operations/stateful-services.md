@@ -80,7 +80,7 @@ Deploy the API, regenerated clients and web app together. `AppendTimelineEntry` 
 
 ### Blueprint routing in demo installations
 
-The namespace starter routes production orders to `platform-k8s` and other environments to `sre-payments`. Both teams are seeded for FjordBank on a fresh demo install. The bootstrap skips demo data when tickets already exist. On an existing demo, create any missing team in the target tenant or publish a routing override for that tenant. The same slug in another tenant does not satisfy the route. Configure a local test receiver before exercising paging.
+The namespace starter routes production orders to `platform-k8s` and other environments to `sre-payments`. Both teams are seeded for FjordBank on a fresh demo install. The bootstrap skips demo data when tickets already exist. On an existing demo, use **On-Call → Teams** to create any missing team in the target tenant or publish a routing override for that tenant. The same slug in another tenant does not satisfy the route. Configure a local test receiver before exercising paging.
 
 ## Blueprint publication and ticket recovery
 
@@ -293,7 +293,7 @@ Before [migration 041](../../schemas/postgres/041_scim_token_receipts.sql), stop
 
 ### Directory groups and grants
 
-Use the returned SCIM User `id` for every member and the returned Group `id` for role assignment. A group owns the team with that ID. Membership and naming changes go through `/scim/v2/Groups`. Provision users first. Unknown users produce HTTP 400. Inactive users do not join a group. Group names can repeat. An external ID identifies a resource at the provider and can be reused after deletion.
+Use the returned SCIM User `id` for every member and the returned Group `id` for role assignment. A group owns the team with that ID. Membership and naming changes go through `/scim/v2/Groups`. Provision users first. Unknown users produce HTTP 400. Inactive users do not join a group. Renaming a group changes the team's display name and preserves its routing slug. Group names can repeat. An external ID identifies a resource at the provider and can be reused after deletion.
 
 `ListScimGroupRoleMappings` returns group choices and assignments from the same snapshot. Use `group_id` and one explicit `spicedb_relation` to assign a role. The available relations are `client_requester`, `client_operator`, `client_approver`, `client_lockbox_approver` and `client_admin`. Several roles can coexist on one group. Remove only the reviewed `mapping_id`. The corresponding team membership grant ends, and direct grants and other groups remain in effect. A group deletion also removes its assignments. An existing ticket, schedule, escalation policy or incident page retains the team without its former membership. Review staffing before the next shift. A recreated group starts with a fresh ID and no roles.
 
@@ -617,6 +617,40 @@ Use tenant team and schedule UUIDs as filters. Omit a filter to list all matches
 
 Before rollout, review existing layer start times, sub-day rotations, handoffs during clock changes and steps without explicit schedule targets. Set valid schedule IDs and review any existing rotations that relied on an assumed start date. Stored start times stay in place.
 
+## Team routing and paging destinations
+
+Open **On-Call → Teams** and check the target tenant. Search by name, routing slug, ID or webhook host. To create a team, choose **New team**, enter the name and slug, then review the destination. To edit or remove a manual team, select **Edit**. Team administrators can see the full settings. Other operators see the destination host and port, with the webhook path, query and signing reference omitted.
+
+- Pick a permanent slug of 1–63 ASCII letters and digits with optional internal hyphens. Letters become lowercase. UUIDs are reserved for IDs. Keep slugs unique within a tenant. An existing ticket keeps the team ID when a display name changes.
+- Use a public HTTPS webhook without user credentials or a URL fragment. The optional signing reference must point to an OpenBao key under `openbao://tenants/<tenant-uuid>/`. Leave the reference empty for the team's derived key. Never paste a secret value. Clear both fields to record pages without sending notifications.
+- Future notifications use the new destination, including new steps on an open incident. Queued deliveries keep their original URL. Before changing a destination, check open incidents and pending deliveries. Coordinate receiver changes with the on-call team.
+- Groups marked **Managed by SCIM** belong to the directory. Manage their membership and display name through SCIM. If a group is removed while its team is still in use, the team remains without its directory memberships. Reload the list before editing a retained team.
+- Check published blueprint routes before removal. A missing target can block new tickets. Reusing the slug directs future slug-based routes to the new team. Removal clears team membership and team assignments on tickets. A rotation, policy or incident history can prevent removal, including archived policies and resolved pages owned by the team.
+
+For API clients, `PartyService.ListTeams` returns the current `version` and `paging_webhook_host`. Treat an absent `scim_managed` as unavailable management details. Create with `UpsertTeam`, omitting `team_id` and leaving `expected_version` zero. Supply the same slug, exact team ID, full settings and current version for edits. Send the reviewed ID and version with `DeleteTeam`. Reuse the same idempotency key and body to recover an uncertain response. For an aborted write, reload and review the current details before using a new key.
+
+### Team migration 047
+
+Pause team, directory and paging writers, including background jobs, and back up the database. Check existing team and Event Hub webhook URLs for fragments and port numbers outside 1–65535. Correct those destinations before rollout so delivery can continue. Run the following query with visibility across tenants. It reports ambiguous and invalid keys. Review references in blueprints and external integrations before assigning distinct valid slugs to the reported team IDs.
+
+```sql
+WITH routes AS (
+    SELECT tenant_id, id, slug, lower(btrim(slug) COLLATE "C") AS route
+    FROM public.teams
+), reviewed AS (
+    SELECT *, count(*) OVER (PARTITION BY tenant_id, route) AS uses
+    FROM routes
+)
+SELECT tenant_id, id, slug, route, uses
+FROM reviewed
+WHERE uses > 1
+   OR route !~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+   OR route ~ '^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$'
+ORDER BY tenant_id, route, id;
+```
+
+Migration `047_team_revisions.sql` trims surrounding spaces, lowercases slugs and starts each team at version 1. It stops on collisions or invalid slugs and never merges teams. Roll out the API, browser and other clients together. Discard open team and manual page drafts, reload settings and verify routes before resuming writes.
+
 ## Editing rotations and paging policies
 
 Deploy the API, generated clients, web app and smoke scripts together. Refresh open tabs before editing. In **On-Call**, select a single tenant. Check the primary, backup and next coverage check under **Incident pages**. Use **Rotations & Overrides** for recurring coverage and short-term handoffs. In **Escalation Policies**, review each target and wait before saving.
@@ -625,7 +659,7 @@ Deploy the API, generated clients, web app and smoke scripts together. Refresh o
 - Create with no `schedule_id` or `policy_id` and `expected_version` zero. Names are unique within each tenant's active rotations or policies. Edit or remove by ID with the version you reviewed. Team ownership cannot change during an edit.
 - Override creation and removal require `expected_schedule_version` and return the incremented `schedule_version`. Choose a positive interval up to 31 days with the end still in the future. Removing a current override restores the next eligible coverage immediately.
 - A policy can target its own team's rotation, a responder, or a team lead in the tenant. The first step starts immediately. Each later wait is 1 to 86,400 seconds. The final wait (default 300 seconds) precedes a repeat or exhaustion. Set zero to five additional cycles.
-- Manual pages require `expected_policy_version`. A page keeps its routing steps even after a policy edit. Review the destination before sending the summary. If the team has no paging webhook, the system records the page without sending an external notification.
+- Manual pages require `expected_policy_version` and the owning team’s `expected_team_version` from `ListTeams`. If either changed, review the current policy and the destination before resubmitting. A page keeps its routing steps even after a policy edit. Review the destination before sending the summary. If the team has no paging webhook, the system records the page without sending an external notification.
 - Resolve triggered and acknowledged incidents before retiring their policy. Policies with page history are archived. Remove references in active policies and finish pages with pinned references before deleting a rotation or team. Remove all overrides before deleting a rotation.
 
 ### Automatic paging

@@ -559,15 +559,25 @@ func TestPG17HardeningTraceFramesTwoPhaseMerkleAndOnCallCAS(t *testing.T) {
 	if err != nil || pol.FinalStepTimeoutSeconds != 120 {
 		t.Fatalf("UpsertEscalationPolicy: %+v err=%v", pol, err)
 	}
-	page, dedup, _, err := st.TriggerIncidentPageAtomicWithNotification(ctx, sess, &v1.IncidentPage{
+	reviewed := team.Version
+	team.PagingWebhook = "https://pager.invalid/hook"
+	if err := st.UpsertTeam(ctx, sess, team); err != nil {
+		t.Fatal(err)
+	}
+	pendingPage := &v1.IncidentPage{
 		TenantId:                    tid,
 		EscalationPolicyId:          pol.Id,
+		PinnedPolicyVersion:         pol.Version,
 		TeamId:                      team.Id,
 		CurrentStep:                 1,
 		CurrentResponderPseudonymId: actorID,
 		TemporalWorkflowId:          "wf-page-" + id.NewV7()[:8],
 		Summary:                     "Router down",
-	}, nil, &OnCallNotificationRecord{
+	}
+	if _, _, _, err := st.TriggerIncidentPageAtomicWithNotification(ctx, sess, pendingPage, reviewed, nil, nil, nil); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("committed a page after the team added a webhook: %v", err)
+	}
+	page, dedup, _, err := st.TriggerIncidentPageAtomicWithNotification(ctx, sess, pendingPage, team.Version, nil, &OnCallNotificationRecord{
 		CycleIndex: 0, StepNumber: 1, OperationID: "op-init", WebhookURL: "https://pager.invalid/hook",
 	}, nil)
 	if err != nil || dedup || page.PinnedPolicyVersion != 1 || page.DeliveryStatus != "SAVED_QUEUED" {

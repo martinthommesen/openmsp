@@ -4,6 +4,7 @@ import { onlineManager } from "@tanstack/react-query"
 import { act } from "react"
 import { afterEach, expect, it } from "vitest"
 import {
+  actions,
   findLabeledControl,
   setControlValue,
   waitFor,
@@ -24,23 +25,7 @@ afterEach(async () => {
 it("rechecks a direct grant, blocks offline confirmation and keeps the section but clears the draft when switching tenants", async () => {
   await setupTestSessionWithClients(null)
   const { host } = await mountAppAt("/governance-audit")
-  function button(name: string) {
-    const b = Array.from(host.querySelectorAll("button")).find(
-      (el) =>
-        el.getAttribute("aria-label") === name ||
-        el.textContent?.trim() === name,
-    )
-    expect(b, name).toBeDefined()
-    return b!
-  }
-  const press = async (name: string) => {
-    const b = await waitFor(() => {
-      const b = button(name)
-      expect(b.disabled).toBe(false)
-      return b
-    })
-    await act(async () => b.click())
-  }
+  const { button, press } = actions(host)
   await press("Direct access")
   await selectTargetTenant(host, DEMO_IDS.tenantFjordBank)
   await waitForText(host, "Current assignments")

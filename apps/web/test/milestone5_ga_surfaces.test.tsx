@@ -2482,8 +2482,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
         listAuthorizedTenants: () => ({ tenants: FIXTURE_TENANTS }),
         listTeams: () => ({
           teams: [
-            { id: TEAM_OPS, tenantId: TENANT_A, slug: "ops", displayName: "Operations" },
-            { id: TEAM_SALES, tenantId: TENANT_A, slug: "sales", displayName: "Sales" },
+            { id: TEAM_OPS, tenantId: TENANT_A, version: 3n, slug: "ops", displayName: "Operations" },
+            { id: TEAM_SALES, tenantId: TENANT_A, version: 1n, slug: "sales", displayName: "Sales" },
           ],
         }),
         listPartyRoles: (req) => req.page?.pageToken === "operators" ? ({
@@ -2619,6 +2619,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           return { pages: [activePage] }
         },
         triggerIncidentPage: async (req) => {
+          expect(req.expectedTeamVersion).toBe(3n)
           triggerCalls.push({
             idempotencyKey: req.idempotencyKey,
             summary: req.summary,

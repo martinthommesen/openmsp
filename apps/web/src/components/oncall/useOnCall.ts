@@ -8,7 +8,10 @@ import { timestampMs } from "@bufbuild/protobuf/wkt"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useMemo, useRef } from "react"
 import { useShellContext } from "../../router"
-import { isWorkspaceEligibleRole } from "../../runtime/persona"
+import {
+  canManageDirectory,
+  isWorkspaceEligibleRole,
+} from "../../runtime/persona"
 import { runWithResilientRpc } from "../../runtime/openmsp_data"
 import { useCommandAttempts } from "../../runtime/useCommandAttempts"
 import { usePartyRoles } from "../../runtime/usePartyRoles"
@@ -214,6 +217,9 @@ export function useOnCall(tenant: string) {
     if (!tenant) return
     await Promise.all([
       client.invalidateQueries({ queryKey: scope }),
+      client.invalidateQueries({
+        queryKey: ["gov-audit-entries", persona.actorId, persona.role, tenant],
+      }),
       roleList.refetch(),
     ])
   }
@@ -225,6 +231,7 @@ export function useOnCall(tenant: string) {
     tenant,
     tenantName,
     canManage,
+    canManageTeams: canManageDirectory(persona.role),
     commands,
     refresh,
     teams,

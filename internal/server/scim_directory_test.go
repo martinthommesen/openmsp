@@ -367,7 +367,10 @@ func TestSCIMRetainsTeamWithSchedule(t *testing.T) {
 			if !c.hasTeam(t, group) || len(c.directoryRoles(t).Groups) != 0 {
 				t.Fatal("expected a retained team without a directory group")
 			}
-			if err := c.deleteTeam(t, group); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+			if err := c.deleteTeam(t, group, 1); connect.CodeOf(err) != connect.CodeAborted {
+				t.Fatalf("outdated directory ownership: %v", err)
+			}
+			if err := c.deleteTeam(t, group, 2); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 				t.Fatalf("deleted team with active schedule: %v", err)
 			}
 			got, err := c.cp.ListOnCallSchedules(t.Context(), v101AuthReq(&v1.ListOnCallSchedulesRequest{TenantId: c.tenant}, c.token))

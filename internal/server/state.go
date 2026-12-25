@@ -2209,6 +2209,7 @@ func (s *State) seedReferenceEnvironment() error {
 	}
 
 	for _, team := range demo.Teams() {
+		team.Version = 1
 		team.CreatedAt = tsNow
 		s.teams[team.TenantId] = append(s.teams[team.TenantId], team)
 	}

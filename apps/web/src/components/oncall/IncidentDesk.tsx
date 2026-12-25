@@ -1,5 +1,9 @@
 import { timestampMs } from "@bufbuild/protobuf/wkt"
-import type { IncidentPage, EscalationPolicy } from "@openmsp/rpc-contracts"
+import type {
+  IncidentPage,
+  EscalationPolicy,
+  Team,
+} from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useState, type FormEvent } from "react"
@@ -35,40 +39,43 @@ function delivery(page: IncidentPage): Feedback {
   }
 }
 
-function destination(policy: EscalationPolicy, data: OnCall) {
+function destination(team: Team | undefined) {
+  if (!team) return "Team unavailable."
   if (usingDemoClients())
     return "Demo mode. No notification will leave this workspace."
-  const team = data.teams.find((t) => t.id === policy.teamId)
-  if (!team) return "Team unavailable."
-  if (!team.pagingWebhook)
-    return "No webhook configured. This records a page without sending a notification."
-  try {
-    return (
-      "The team webhook at " +
-      new URL(team.pagingWebhook).host +
-      " will receive this summary."
-    )
-  } catch {
-    return "The team webhook address is invalid. Check the team settings."
-  }
+  return team.pagingWebhookHost
+    ? "The team webhook at " +
+        team.pagingWebhookHost +
+        " will receive this summary."
+    : "No webhook configured. This records a page without sending a notification."
 }
+
+type Selection = { policy: EscalationPolicy; team: Team | undefined }
 
 function PageForm({ data, draft }: { data: OnCall; draft: Draft }) {
   const [feedback, notify] = useState<Feedback | null>(null)
   const { commands, policies, policyList, tenant } = data
-  const [selection, select] = useState<EscalationPolicy | null>(null)
+  const [review, setReview] = useState<Selection | null>(null)
+  const selection = review?.policy
+  const teamFor = (id: string) => data.teams.find((t) => t.id === id)
+  function select(policy: EscalationPolicy | null) {
+    setReview(policy ? { policy, team: teamFor(policy.teamId) } : null)
+  }
   const [summary, setSummary] = useState("")
   const slot = "manual-page"
   const submitting = commands.pending(slot)
   const current = policies.find((p) => p.id === selection?.id)
-  const changed =
+  const currentTeam = current && teamFor(current.teamId)
+  const policyChanged =
     !!selection && (!current || current.version !== selection.version)
-  const unavailable =
-    !!selection && !data.teams.some((t) => t.id === selection.teamId)
+  const teamChanged =
+    !!selection && currentTeam?.version !== review?.team?.version
+  const changed = policyChanged || teamChanged
   const request = {
     tenantId: tenant,
     escalationPolicyId: selection?.id ?? "",
     expectedPolicyVersion: selection?.version ?? 0n,
+    expectedTeamVersion: review?.team?.version ?? 0n,
     summary: summary.trim(),
     triggerReason: "manual_operator_page",
   }
@@ -79,7 +86,10 @@ function PageForm({ data, draft }: { data: OnCall; draft: Draft }) {
     !!selection &&
     (retry ||
       (!changed &&
-        !unavailable &&
+        !!currentTeam &&
+        request.expectedTeamVersion > 0n &&
+        data.teamList.fetchStatus !== "paused" &&
+        policyList.fetchStatus !== "paused" &&
         selection.version > 0n &&
         policyList.isSuccess &&
         data.teamList.isSuccess))
@@ -172,15 +182,17 @@ function PageForm({ data, draft }: { data: OnCall; draft: Draft }) {
         {selection && (
           <div {...stylex.props(layout.preview, ui.formStack)}>
             <strong>
-              {data.teamName(selection.teamId)} · {selection.name} v
-              {selection.version.toString()}
+              {review?.team?.displayName || selection.teamId} · {selection.name}{" "}
+              v{selection.version.toString()}
             </strong>
             <span>First step · {data.target(selection.steps[0])}</span>
-            <span>{destination(selection, data)}</span>
+            <span>{destination(review?.team)}</span>
             {changed && (
               <div {...stylex.props(ui.formStack)}>
                 <span {...stylex.props(layout.warning)}>
-                  This policy changed while you were writing.
+                  {policyChanged
+                    ? "This policy changed while you were writing."
+                    : "The paging team changed while you were writing."}
                 </span>
                 <div>
                   <Button
@@ -191,7 +203,9 @@ function PageForm({ data, draft }: { data: OnCall; draft: Draft }) {
                     }}
                   >
                     {current
-                      ? "Review version " + current.version
+                      ? policyChanged
+                        ? "Review version " + current.version
+                        : "Review destination"
                       : "Clear selection"}
                   </Button>
                 </div>
