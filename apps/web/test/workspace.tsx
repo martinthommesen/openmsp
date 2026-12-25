@@ -23,11 +23,15 @@ import { findLabeledControl, setControlValue, waitFor } from "./dom"
 window.scrollTo = vi.fn()
 Element.prototype.scrollIntoView = vi.fn()
 
-export async function selectTargetTenant(host: HTMLElement, tenantId: string) {
+export async function selectTargetTenant(
+  host: HTMLElement,
+  tenantId: string,
+  label: "Target Tenant" | "Organization" = "Target Tenant",
+) {
   const select = await waitFor(() => {
     const el = findLabeledControl<HTMLSelectElement>(
       host,
-      "Target Tenant",
+      label,
       "select",
     )
     expect(Array.from(el.options).some((o) => o.value === tenantId)).toBe(true)

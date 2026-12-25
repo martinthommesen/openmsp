@@ -128,9 +128,11 @@ Select a restricted tenant in the header or open JIT Lockbox & Elevation in Gove
 
 If a response is lost, retry the unchanged form before closing it. The browser keeps the command ID with that draft in memory. Closing the view stops waiting and can discard that ID. It cannot recall a request the server has already accepted. Check access before submitting a new one. The control plane checks each subscriber’s access when it receives a revocation event. Only a subscriber who lost access receives scope tombstones. Revocation removes that tenant’s rows, cursors and query cache entries and notifies other tabs in the same session. A failed directory refresh leaves the revoked tenant unavailable.
 
-The **Peer requests** queue on the same governance tab lists pending requests by other operators. Select **All authorized tenants** to review across eligible tenants or use a single tenant in the header to narrow the queue. Peer review uses a separate, memory-only query. Reviewing a request gives no access to the underlying ticket or to the tenant’s synchronized data. The request form has its own explicit tenant selection.
+The **Peer requests** queue on the same governance tab lists pending requests by other operators. Select **All authorized tenants** to review across eligible tenants or use a single tenant in the header to narrow the queue. Peer review uses a separate, memory-only query. Reviewing a request gives no access to the underlying ticket or to the tenant’s synchronized data. The request form has its own explicit tenant selection. Each page shows the proposed durations, reasons and local decision deadlines. Choose **Refresh from start** to pick up requests submitted while you were reviewing an older page.
 
 Client approvers and admins review customer lockbox requests in the portal for their own organization. Select **Review access** to check the requester, tenant, ticket or alarm ID, justification, grant duration and decision deadline. Granting access starts the clock immediately. Rejecting an individual request leaves other requests and active grants unchanged.
+
+In the opt-in browser demo, select **Nordic Defense Systems** and enter the active ticket `ND-SEC-881` and a justification. The example policy grants up to one hour. If you resolve the ticket, it can no longer support a new grant. The demo keeps its records in the current page and starts over on a full reload.
 
 ### Decisions, drafts and execution history
 
@@ -139,6 +141,8 @@ Triage lists each proposal for a ticket. Select **Review change** to inspect the
 Use **Edit proposal** to change the desired result. Keep the listed target resources and the expected current revision. **Save and reset votes** clears previous votes and leaves the request pending. A connector change requires a new evaluation. The requester and every editor must leave the decision to independent reviewers. A reviewer who has already voted cannot vote twice on the same revision. If a request changes during review, close the dialog and reopen the current revision. Cancelling or finishing a run expires any still-pending proposals for that execution.
 
 Unchanged order, note and decision retries in the same editor reuse their command IDs. Sending a note preserves any newer text the operator has typed. The flight recorder is available to MSP operators. Cancellation records the requested stop and queues workflow cancellation. A finished execution keeps its original outcome.
+
+To try a co-signature in the browser demo, open `FB-INC-1042` as an MSP operator and review the rollback. After you approve it, switch to Henrik Solberg and review the same request in the portal. The decision window lasts 45 minutes from demo startup. Letting it expire ends the run without applying a change. A single vote leaves the run waiting for the other reviewer.
 
 ### Direct access
 

@@ -1,16 +1,15 @@
-import { clone, create } from "@bufbuild/protobuf"
+import { create } from "@bufbuild/protobuf"
 import {
   timestampFromMs,
   timestampMs,
   timestampNow,
+  type Timestamp,
 } from "@bufbuild/protobuf/wkt"
 import { Code, ConnectError, type ServiceImpl } from "@connectrpc/connect"
 import {
   AgentExecutionSchema,
-  ApprovalRequestSummarySchema,
   type ApprovalRequestSummary,
   AutonomyTier,
-  DEMO_IDS,
   type IntelligenceService,
   TracePhase,
 } from "@openmsp/rpc-contracts"
@@ -20,10 +19,9 @@ import { isMspRole, type OidcPersonaRole } from "./persona"
 
 export function demoExecutions(
   roleFor: (tenant: string) => OidcPersonaRole | undefined,
-  approvals: Map<string, ApprovalRequestSummary>,
+  proposal: ApprovalRequestSummary,
   command: DemoCommand,
 ) {
-  const proposal = approvals.get(DEMO_IDS.approvalApr501)!
   const { agentExecutionId: id, tenantId, workItemId } = proposal
   const created = timestampMs(proposal.createdAt!) - 60000
   let run = create(AgentExecutionSchema, {
@@ -68,18 +66,47 @@ export function demoExecutions(
   }))
   const waiters = new Set<() => void>()
   function finish(
-    status: "COMPLETED" | "CANCELLED" | "APPROVAL_REJECTED",
+    status:
+      "COMPLETED" | "CANCELLED" | "APPROVAL_REJECTED" | "APPROVAL_EXPIRED",
     summary: string,
+    completedAt = timestampNow(),
   ) {
-    run = { ...run, status, completedAt: timestampNow() }
+    run = { ...run, status, completedAt }
     steps.push({
       stepIndex: BigInt(steps.length + 1),
       frameId: "result",
-      timestamp: run.completedAt!,
-      phase: TracePhase.COMPLETE,
+      timestamp: completedAt,
+      phase:
+        status === "APPROVAL_EXPIRED" ? TracePhase.ERROR : TracePhase.COMPLETE,
       summary,
     })
     for (const wake of waiters) wake()
+  }
+
+  // Each demo has one supervised action. Queries, snapshots and the stream
+  // advance it against the same deadline, even after a suspended browser tab.
+  const deadline = timestampMs(proposal.expiresAt!)
+  function closePending(at: Timestamp) {
+    if (proposal.status === "PENDING") {
+      proposal = {
+        ...proposal,
+        version: proposal.version + 1n,
+        status: "EXPIRED",
+        resolvedAt: at,
+      }
+    }
+  }
+
+  function currentApproval() {
+    if (proposal.status === "PENDING" && Date.now() >= deadline) {
+      closePending(proposal.expiresAt!)
+      finish(
+        "APPROVAL_EXPIRED",
+        "The decision deadline passed without approval.",
+        proposal.expiresAt,
+      )
+    }
+    return proposal
   }
 
   function requireOperator(tenant: string) {
@@ -94,11 +121,13 @@ export function demoExecutions(
     requireOperator(req.tenantId)
     if (req.tenantId !== tenantId || req.agentExecutionId !== id)
       throw new ConnectError("Execution not found.", Code.NotFound)
+    currentApproval()
   }
 
   const methods = {
     listAgentExecutions: async (req) => {
       requireOperator(req.tenantId)
+      currentApproval()
       const matching =
         req.tenantId === tenantId &&
         (!req.workItemId || req.workItemId === workItemId)
@@ -122,19 +151,7 @@ export function demoExecutions(
             Code.FailedPrecondition,
           )
         finish("CANCELLED", "Cancelled by the operator.")
-        for (const apr of approvals.values()) {
-          if (
-            apr.status !== "PENDING" ||
-            apr.tenantId !== tenantId ||
-            apr.agentExecutionId !== id
-          )
-            continue
-          const closed = clone(ApprovalRequestSummarySchema, apr)
-          closed.status = "EXPIRED"
-          closed.version++
-          closed.resolvedAt = run.completedAt
-          approvals.set(apr.id, closed)
-        }
+        closePending(run.completedAt!)
         return {
           execution: run,
           auditSeal: { entryHash: "ca9ce11ed000112233445566778899aa" },
@@ -162,27 +179,28 @@ export function demoExecutions(
         if (run.completedAt) return
         await new Promise<void>((resolve) => {
           const wake = () => {
+            clearTimeout(timer)
             waiters.delete(wake)
             ctx.signal.removeEventListener("abort", wake)
             resolve()
           }
+          const timer = setTimeout(wake, Math.max(1, deadline - Date.now()))
           waiters.add(wake)
           ctx.signal.addEventListener("abort", wake, { once: true })
         })
       }
     },
   } satisfies Partial<ServiceImpl<typeof IntelligenceService>>
-  function onDecision(approval: ApprovalRequestSummary) {
-    if (
-      approval.tenantId !== tenantId ||
-      approval.agentExecutionId !== id ||
-      run.completedAt
-    )
-      return
+  function recordDecision(approval: ApprovalRequestSummary) {
+    proposal = approval
     if (approval.status === "APPROVED")
-      finish("COMPLETED", "Rollback verified after approval.")
+      finish(
+        "COMPLETED",
+        "Rollback verified after approval.",
+        approval.resolvedAt,
+      )
     if (approval.status === "REJECTED")
-      finish("APPROVAL_REJECTED", "Approval rejected.")
+      finish("APPROVAL_REJECTED", "Approval rejected.", approval.resolvedAt)
   }
-  return { methods, onDecision }
+  return { methods, currentApproval, recordDecision }
 }

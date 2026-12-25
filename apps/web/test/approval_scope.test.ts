@@ -2,14 +2,13 @@ import { Code } from "@connectrpc/connect"
 import { describe, expect, it } from "vitest"
 import { validateAmendmentDraft } from "../src/runtime/approval_payload"
 import { sameRevision } from "../src/runtime/approvals"
-import {
-  SEEDED_APPROVALS,
-  createDemoFallbackClients,
-} from "../src/runtime/demo_fixtures"
+import { demoProposal } from "../src/runtime/demo_approvals"
+import { createDemoFallbackClients } from "../src/runtime/demo_fixtures"
+import { projectApprovalFromProto } from "../src/runtime/openmsp_data"
 import { computeBytesSha256Hex } from "../src/runtime/digest"
 import { canonicalizeJsonForCompare } from "../src/runtime/json_compare"
 
-const proposal = SEEDED_APPROVALS[0]!
+const proposal = projectApprovalFromProto(demoProposal())
 const payload = JSON.parse(proposal.currentPayloadJson) as Record<
   string,
   string

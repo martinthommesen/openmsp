@@ -103,7 +103,7 @@ function demoPreview(bp: Blueprint, ov: TenantBlueprintOverride): Blueprint {
 
 export function demoCatalog(
   persona: () => ActivePersona,
-  hasGrant: () => boolean,
+  roleFor: (tenantId: string) => ActivePersona["role"] | undefined,
   execute: DemoCommand,
 ) {
   const localBlueprints: Array<Blueprint> = starterBlueprints().map((entry) =>
@@ -136,16 +136,8 @@ export function demoCatalog(
       enabled: true,
     },
   ]
-  const canSee = (tenant: string) => {
-    const p = persona()
-    return (
-      p.role !== "compliance_auditor" &&
-      (!tenant ||
-        (isMspRole(p.role)
-          ? tenant !== DEMO_IDS.tenantNordicDefense || hasGrant()
-          : p.boundTenantId === tenant))
-    )
-  }
+  const canSee = (tenant: string) =>
+    tenant ? !!roleFor(tenant) : persona().role !== "compliance_auditor"
   const checkScope = (tenant: string, manage = false) => {
     const p = persona()
     if (

@@ -1,3 +1,4 @@
+import { demoAccess } from "./demo_access"
 import { bankingPolicyID, demoSla } from "./demo_sla"
 import { initialTeams, demoTeams } from "./demo_teams"
 import { demoAlarms } from "./demo_alarms"
@@ -19,12 +20,9 @@ import { demoTicketLinks } from "./demo_ticket_links"
 import { isMspRole } from "./persona"
 import { demoCatalog } from "./demo_catalog"
 import { demoUsage } from "./demo_usage"
-import { demoExecutions } from "./demo_executions"
-import { validateAmendmentDraft } from "./approval_payload"
-import { computeBytesSha256Hex } from "./digest"
-import { clone, create } from "@bufbuild/protobuf"
+import { demoApprovals, paymentsBinding } from "./demo_approvals"
+import { create } from "@bufbuild/protobuf"
 import {
-  timestampFromDate,
   timestampFromMs,
   timestampMs,
 } from "@bufbuild/protobuf/wkt"
@@ -32,21 +30,15 @@ import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   AlarmAckState,
   AlarmLifecycleState,
-  ApprovalRequestSummarySchema,
-  ApprovalDecisionRecordSchema,
   AuditService,
-  AutonomyTier,
   CatalogService,
   CfsHealthSummarySchema,
   type ConnectorBinding,
   ConnectorService,
   DEMO_IDS,
-  TEMPORAL_WORKER_ID,
   EventHubService,
   type HubSubscription,
   IntelligenceService,
-  JitApprovalMode,
-  JitGrantState,
   type MaintenanceWindow,
   MaintenanceWindowKind,
   makeClientsFromTransport,
@@ -60,7 +52,6 @@ import {
   ScopeCollectionCursorSchema,
   SeverityLevel,
   SyncService,
-  TenantStatus,
   TopologyService,
   VisibilityTier,
   type WebhookDeliveryRecord,
@@ -70,14 +61,9 @@ import {
 import type {
   ActivePersona,
   AlarmRow,
-  ApprovalRow,
 } from "./openmsp_data"
 
 export const DEMO_STORE_EPOCH_ID = "2fd10e94-85e4-57bf-9f5c-3ad607257828"
-
-const paymentsBinding = "23a9df4b-1b4c-5f0d-8e1a-500000000101"
-export const DEMO_INITIAL_APPROVAL_PAYLOAD =
-  '{"application":"payments-checkout","target_sid_uri":"sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api","target_revision":"7f3d901","expected_current_revision":"a81f2c9"}'
 
 export const SEEDED_WORK_ITEMS: ReadonlyArray<DemoWorkItem> = [
   {
@@ -206,111 +192,6 @@ export const SEEDED_ALARMS: ReadonlyArray<AlarmRow> = [
   },
 ]
 
-export const SEEDED_APPROVALS: ReadonlyArray<ApprovalRow> = [
-  {
-    id: DEMO_IDS.approvalApr501,
-    version: 1n,
-    subjectKind: "AGENT_MCP_ACTION",
-    requesterPseudonymId: TEMPORAL_WORKER_ID,
-    modifierPseudonymIds: [],
-    voterIds: [],
-    requiredServices: ["sid:cfs:fjordbank:instant-payments"],
-    coveredServices: [],
-    createdAtMs: Date.now(),
-    expiresAtMs: Date.now() + 45 * 60_000,
-    tenantId: DEMO_IDS.tenantFjordBank,
-    workItemId: DEMO_IDS.workItemFjordBank1042,
-    agentExecutionId: DEMO_IDS.agentExec701,
-    mcpToolName: "argocd.rollbackToRevision",
-    connectorBindingId: paymentsBinding,
-    connectorBindingVersion: 1n,
-    expectedTargetPreconditionRevision: "a81f2c9",
-    targetResourceUris: [
-      "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
-    ],
-    currentPayloadJson: DEMO_INITIAL_APPROVAL_PAYLOAD,
-    currentPayloadJcsSha256:
-      "70299ca5de240a879b0d4bac38e24a9249a9d804320f9e7b520f138c96a9ecd5",
-    requireClientProdCosign: true,
-    decisionCount: 0,
-    status: "PENDING",
-    lastModifierPseudonymId: "",
-  },
-]
-
-const organizations = [
-  {
-    id: DEMO_IDS.tenantFjordBank,
-    providerId: DEMO_IDS.providerNordicCloud,
-    slug: "fjordbank-asa",
-    displayName: "FjordBank ASA",
-    status: TenantStatus.ACTIVE,
-    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_1_SUPERVISED,
-    autonomyGovernance: {
-      requireClientProductionSignoff: true,
-      requireJitForMsp: false,
-    },
-    whiteLabelConfig: {
-      brandName: "FjordBank Service Hub",
-      customDomain: "service.fjordbank.no",
-      primaryColorHex: "#1D4ED8",
-    },
-  },
-  {
-    id: DEMO_IDS.tenantOsloLogistics,
-    providerId: DEMO_IDS.providerNordicCloud,
-    slug: "oslo-logistics",
-    displayName: "Oslo Logistics AS",
-    status: TenantStatus.ACTIVE,
-    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_2_CATALOG_AUTOPILOT,
-    autonomyGovernance: {
-      requireClientProductionSignoff: false,
-      requireJitForMsp: false,
-    },
-    whiteLabelConfig: {
-      brandName: "Oslo Logistics IT Portal",
-      customDomain: "it.oslologistics.no",
-      primaryColorHex: "#0369A1",
-    },
-  },
-  {
-    id: DEMO_IDS.tenantBergenEnergy,
-    providerId: DEMO_IDS.providerNordicCloud,
-    slug: "bergen-energy",
-    displayName: "Bergen Energy Grid",
-    status: TenantStatus.ACTIVE,
-    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_3_AUTONOMOUS,
-    autonomyGovernance: {
-      requireClientProductionSignoff: false,
-      requireJitForMsp: false,
-    },
-    whiteLabelConfig: {
-      brandName: "Bergen Grid Operations",
-      customDomain: "support.bergengrid.no",
-      primaryColorHex: "#15803D",
-    },
-  },
-  {
-    id: DEMO_IDS.tenantNordicDefense,
-    providerId: DEMO_IDS.providerNordicCloud,
-    slug: "nordic-defense",
-    displayName: "Nordic Defense Systems",
-    status: TenantStatus.ACTIVE,
-    defaultAutonomyTier: AutonomyTier.AUTONOMY_TIER_0_OBSERVE,
-    autonomyGovernance: {
-      requireClientProductionSignoff: true,
-      requireJitForMsp: true,
-      jitApprovalMode: JitApprovalMode.SELF_SERVICE_TICKET_VERIFIED,
-      maxJitDurationSecs: 3600,
-    },
-    whiteLabelConfig: {
-      brandName: "Nordic Defense Support",
-      customDomain: "portal.nordicdefense.no",
-      primaryColorHex: "#334155",
-    },
-  },
-]
-
 export interface DemoRuntimeHooks {
   readonly getCurrentPersona: () => ActivePersona
 }
@@ -318,30 +199,13 @@ export interface DemoRuntimeHooks {
 export const createDemoFallbackClients = (
   hooks: DemoRuntimeHooks,
 ): OpenMspClients => {
-  const jitExpires = new Map<string, number>()
-  const hasGrant = () => {
-    const persona = hooks.getCurrentPersona()
-    return (
-      isMspRole(persona.role) &&
-      (jitExpires.get(persona.actorId) ?? 0) > Date.now()
-    )
-  }
+  const demoCommand = createDemoCommand(hooks.getCurrentPersona)
+  const access = demoAccess(hooks.getCurrentPersona, demoCommand)
+  const { activeOrganizations, roleFor } = access
+  const seededTickets = [...SEEDED_WORK_ITEMS, SEEDED_ND_SOVEREIGN_WORK_ITEM]
   const localWorkItems = new Map<string, DemoWorkItem>(
-    SEEDED_WORK_ITEMS.map((wi) => [wi.id, { ...wi }]),
+    seededTickets.map((wi) => [wi.id, { ...wi }]),
   )
-  function activeOrganizations(requested: readonly string[] = []) {
-    const persona = hooks.getCurrentPersona()
-    const filter = new Set(requested.map((t) => t.trim().toLowerCase()))
-    const elevated = hasGrant()
-    return organizations.filter((t) => {
-      if (filter.size && !filter.has(t.id) && !filter.has(t.slug)) return false
-      if (isMspRole(persona.role))
-        return !t.autonomyGovernance.requireJitForMsp || elevated
-      return (
-        persona.role !== "compliance_auditor" && persona.boundTenantId === t.id
-      )
-    })
-  }
   function visibleCollections(requested?: readonly string[]) {
     const persona = hooks.getCurrentPersona()
     const tenants = new Set<string>(
@@ -356,7 +220,6 @@ export const createDemoFallbackClients = (
       tenants,
       workItems,
       alarms: requester ? [] : [...localAlarms.rows.values()].filter(permitted),
-      approvals: requester ? [] : SEEDED_APPROVALS.filter(permitted),
     }
   }
   function findVisibleTicket(tenantId: string, id: string) {
@@ -368,38 +231,6 @@ export const createDemoFallbackClients = (
     if (!found) throw new ConnectError("Ticket not found", Code.NotFound)
     return found
   }
-  const localApprovals = new Map(
-    SEEDED_APPROVALS.map((apr) => [
-      apr.id,
-      create(ApprovalRequestSummarySchema, {
-        id: apr.id,
-        tenantId: apr.tenantId,
-        subjectKind: apr.subjectKind,
-        requesterPseudonymId: apr.requesterPseudonymId,
-        workItemId: apr.workItemId,
-        agentExecutionId: apr.agentExecutionId,
-        mcpToolName: apr.mcpToolName,
-        connectorBindingId: apr.connectorBindingId,
-        connectorBindingVersion: apr.connectorBindingVersion,
-        expectedTargetPreconditionRevision:
-          apr.expectedTargetPreconditionRevision,
-        targetResourceUris: [...apr.targetResourceUris],
-        currentPayloadJson: apr.currentPayloadJson,
-        currentPayloadJcsSha256: apr.currentPayloadJcsSha256,
-        version: apr.version,
-        status: apr.status,
-        createdAt: timestampFromMs(apr.createdAtMs!),
-        expiresAt: timestampFromMs(apr.expiresAtMs!),
-        quorum: {
-          requireClientProdCosign: apr.requireClientProdCosign,
-          enforceFourEyes: true,
-          allProductionCfsUris: [...apr.requiredServices],
-        },
-      }),
-    ]),
-  )
-  const visibleApprovals = () =>
-    visibleCollections().approvals.map((apr) => localApprovals.get(apr.id)!)
   const localMaintWindows: Array<MaintenanceWindow> = [
     {
       $typeName: "openmsp.v1.MaintenanceWindow",
@@ -414,10 +245,6 @@ export const createDemoFallbackClients = (
       createdByPseudonymId: DEMO_IDS.actorAstrid,
     },
   ]
-  const demoCommand = createDemoCommand(hooks.getCurrentPersona)
-  const roleFor = (tenantId: string) =>
-    activeOrganizations().some((tenant) => tenant.id === tenantId)
-      ? hooks.getCurrentPersona().role : undefined
   const sla = demoSla(roleFor, id => [...localWorkItems.values()].some(w=>w.slaPolicyId===id), demoCommand)
   function bindingIndex(req: {
     tenantId: string
@@ -529,10 +356,21 @@ export const createDemoFallbackClients = (
         "8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c",
     },
   ]
-  const executions = demoExecutions(roleFor, localApprovals, demoCommand)
+  const approvals = demoApprovals(
+    hooks.getCurrentPersona,
+    roleFor,
+    (apr) => localConnectors.some(
+      (b) =>
+        b.tenantId === apr.tenantId &&
+        b.id === apr.connectorBindingId &&
+        b.enabled &&
+        b.version === apr.connectorBindingVersion,
+    ),
+    demoCommand,
+  )
   const directory = demoDirectory(
     hooks.getCurrentPersona,
-    (tenant) => activeOrganizations([tenant]).some((org) => org.id === tenant),
+    (tenant) => roleFor(tenant) !== undefined,
     demoCommand,
   )
 
@@ -569,76 +407,12 @@ export const createDemoFallbackClients = (
 
   const transport = createRouterTransport(({ service }) => {
     service(PartyService, {
-      listAuthorizedTenants: () => {
-        const persona = hooks.getCurrentPersona()
-        const operator = isMspRole(persona.role)
-        const active = hasGrant()
-        const restricted = organizations.find(
-          (t) => t.id === DEMO_IDS.tenantNordicDefense,
-        )!
-        return {
-          tenants:
-            persona.role === "compliance_auditor"
-              ? organizations.map(({ id, displayName }) => ({
-                  id,
-                  displayName,
-                }))
-              : activeOrganizations(),
-          jitTargets: operator
-            ? [
-                {
-                  id: restricted.id,
-                  displayName: restricted.displayName,
-                  maxJitDurationSecs:
-                    restricted.autonomyGovernance.maxJitDurationSecs,
-                  active,
-                },
-              ]
-            : [],
-        }
-      },
-      requestJitElevation: (req) => {
-        const ticket = req.verifiedWorkItemId.trim()
-        if (
-          req.tenantId !== DEMO_IDS.tenantNordicDefense ||
-          !req.justification.trim() ||
-          (ticket !== "ND-SEC-881" && ticket !== DEMO_IDS.workItemNordicSec881)
-        ) {
-          throw new Error(
-            `Active incident verification failed: ticket "${ticket}" was not found or is resolved in ${req.tenantId}`,
-          )
-        }
-        const expiresAt = Date.now() + req.durationSeconds * 1000
-        jitExpires.set(hooks.getCurrentPersona().actorId, expiresAt)
-        if (!localWorkItems.has(SEEDED_ND_SOVEREIGN_WORK_ITEM.id)) {
-          localWorkItems.set(
-            SEEDED_ND_SOVEREIGN_WORK_ITEM.id,
-            SEEDED_ND_SOVEREIGN_WORK_ITEM,
-          )
-        }
-        return {
-          tenantId: req.tenantId,
-          state: JitGrantState.ACTIVE,
-          expiresAt: timestampFromDate(new Date(expiresAt)),
-          auditSeal: { entryHash: "9f0c81b3a12e7744c0b8f391a6d2e418" },
-        }
-      },
-      revokeJitElevation: (req) => {
-        if (req.tenantId === DEMO_IDS.tenantNordicDefense)
-          jitExpires.delete(hooks.getCurrentPersona().actorId)
-        return {
-          auditSeal: { entryHash: "c41d90a8b7e6f51234098765fedcba11" },
-        }
-      },
+      ...access.services(localWorkItems, localAlarms.rows),
       ...directory.party,
       ...teamService,
     })
 
-    const topology = demoTopology(
-      [...SEEDED_WORK_ITEMS, SEEDED_ND_SOVEREIGN_WORK_ITEM],
-      roleFor,
-      demoCommand,
-    )
+    const topology = demoTopology(seededTickets, roleFor, demoCommand)
     service(TopologyService, topology.service)
 
     service(OperationsService, {
@@ -670,7 +444,7 @@ export const createDemoFallbackClients = (
     })
 
     service(CatalogService, {
-      ...demoCatalog(hooks.getCurrentPersona, hasGrant, demoCommand),
+      ...demoCatalog(hooks.getCurrentPersona, roleFor, demoCommand),
       ...sla.catalog,
       listMaintenanceWindows: (req) => {
         const { rows, page } = demoPage(
@@ -783,188 +557,15 @@ export const createDemoFallbackClients = (
       },
       ...demoKnowledge(
         hooks.getCurrentPersona,
-        (tenantId) =>
-          activeOrganizations().some((tenant) => tenant.id === tenantId),
+        (tenantId) => roleFor(tenantId) !== undefined,
         findVisibleTicket,
         demoCommand,
       ),
-      ...demoUsage((raw) => {
-        const key = raw.trim().toLowerCase()
-        const tenant = organizations.find((t) => t.id === key || t.slug === key)
-        if (!tenant) return
-        const role = hooks.getCurrentPersona().role
-        if (role === "compliance_auditor" || roleFor(tenant.id))
-          return { tenantId: tenant.id, role }
-      }, demoCommand),
+      ...demoUsage(access.usageScope, demoCommand),
     })
 
     service(IntelligenceService, {
-      ...executions.methods,
-      listApprovalRequests: (req) => {
-        const items = visibleApprovals().filter(
-          (apr) =>
-            (!req.tenantIds.length || req.tenantIds.includes(apr.tenantId)) &&
-            (!req.status || req.status === apr.status) &&
-            (!req.forJitPeerReview ||
-              (apr.subjectKind === "JIT_BREAK_GLASS" &&
-                !apr.quorum?.requireClientProdCosign &&
-                apr.status === "PENDING" &&
-                apr.requesterPseudonymId !==
-                  hooks.getCurrentPersona().actorId)),
-        )
-        return { items, page: { totalCount: BigInt(items.length) } }
-      },
-      decideApprovalRequest: async (req) => {
-        const reviewer = hooks.getCurrentPersona()
-        const modifying = req.amendOnly || req.modifiedPayloadJson !== undefined
-        let amendment: { canonical: string; digest: string } | undefined
-        if (modifying) {
-          const draft = req.modifiedPayloadJson ?? ""
-          const previous = visibleApprovals().find(
-            (item) =>
-              item.id === req.approvalRequestId &&
-              item.tenantId === req.tenantId,
-          )
-          if (
-            previous &&
-            previous.currentPayloadJcsSha256 === req.expectedPayloadJcsSha256
-          ) {
-            const parsed = validateAmendmentDraft(
-              draft,
-              previous.currentPayloadJson,
-            )
-            if (!parsed.valid)
-              throw new ConnectError(
-                parsed.errorMessage ?? "Make a change before saving.",
-                Code.InvalidArgument,
-              )
-            const digest = await computeBytesSha256Hex(
-              new TextEncoder().encode(parsed.canonical),
-            )
-            amendment = { canonical: parsed.canonical, digest }
-          }
-        }
-        const persona = hooks.getCurrentPersona()
-        if (
-          persona.actorId !== reviewer.actorId ||
-          persona.role !== reviewer.role ||
-          persona.boundTenantId !== reviewer.boundTenantId
-        )
-          throw new ConnectError(
-            "The reviewer changed. Reopen the proposal.",
-            Code.FailedPrecondition,
-          )
-        const apr = visibleApprovals().find(
-          (a) => a.id === req.approvalRequestId && a.tenantId === req.tenantId,
-        )
-        const client =
-          persona.role === "client_approver" || persona.role === "client_admin"
-        if (!apr || (!client && !isMspRole(persona.role)))
-          throw new ConnectError(
-            "You cannot review this proposal.",
-            Code.PermissionDenied,
-          )
-        if (
-          modifying &&
-          (persona.role === "client_approver" ||
-            apr.subjectKind === "JIT_BREAK_GLASS")
-        )
-          throw new ConnectError(
-            "This request cannot be edited.",
-            Code.PermissionDenied,
-          )
-        return demoCommand(req, () => {
-          if (
-            apr.status !== "PENDING" ||
-            !apr.expiresAt ||
-            timestampMs(apr.expiresAt) <= Date.now() ||
-            apr.currentPayloadJcsSha256 !== req.expectedPayloadJcsSha256
-          )
-            throw new ConnectError(
-              "This proposal changed or closed. Review the current revision.",
-              Code.FailedPrecondition,
-            )
-
-          if (
-            (modifying || req.approved) &&
-            apr.connectorBindingId &&
-            !localConnectors.some(
-              (b) =>
-                b.tenantId === apr.tenantId &&
-                b.id === apr.connectorBindingId &&
-                b.enabled &&
-                b.version === apr.connectorBindingVersion,
-            )
-          )
-            throw new ConnectError(
-              "The connector changed. Request a new evaluation.",
-              Code.FailedPrecondition,
-            )
-          if (modifying) {
-            if (!amendment)
-              throw new ConnectError(
-                "Refresh the proposal.",
-                Code.FailedPrecondition,
-              )
-            const edited = clone(ApprovalRequestSummarySchema, apr)
-            edited.currentPayloadJson = amendment.canonical
-            edited.currentPayloadJcsSha256 = amendment.digest
-            edited.lastModifierPseudonymId = persona.actorId
-            if (!edited.modifierPseudonymIds.includes(persona.actorId))
-              edited.modifierPseudonymIds.push(persona.actorId)
-            edited.version++
-            if (edited.quorum) edited.quorum.satisfiedCfsUris = []
-            edited.decisions = []
-            localApprovals.set(apr.id, edited)
-            return { quorumFullySatisfied: false, approval: edited }
-          }
-          if (
-            apr.modifierPseudonymIds.includes(persona.actorId) ||
-            apr.requesterPseudonymId === persona.actorId ||
-            apr.decisions.some((d) => d.approverPseudonymId === persona.actorId)
-          ) {
-            throw new ConnectError(
-              "An independent reviewer is required.",
-              Code.PermissionDenied,
-            )
-          }
-          const satisfied =
-            req.approved &&
-            (!apr.quorum?.requireClientProdCosign ||
-              apr.decisions.some(
-                (d) => d.approved && d.approverIsClientRole !== client,
-              ))
-          const services = apr.quorum?.allProductionCfsUris ?? []
-          const approval = clone(ApprovalRequestSummarySchema, apr)
-          approval.version++
-          approval.status = !req.approved
-            ? "REJECTED"
-            : satisfied
-              ? "APPROVED"
-              : "PENDING"
-          if (approval.quorum && satisfied)
-            approval.quorum.satisfiedCfsUris = [...services]
-          approval.decisions.push(
-            create(ApprovalDecisionRecordSchema, {
-              id: newUuidV7(),
-              approverPseudonymId: persona.actorId,
-              approved: req.approved,
-              approverIsClientRole: client,
-              approvedPayloadJcsSha256: apr.currentPayloadJcsSha256,
-              satisfiedCfsUris: services,
-            }),
-          )
-          if (approval.status !== "PENDING")
-            approval.resolvedAt = timestampFromMs(Date.now())
-          localApprovals.set(apr.id, approval)
-          executions.onDecision(approval)
-          return {
-            quorumFullySatisfied: satisfied,
-            capabilityTokenJti: satisfied ? newUuidV7() : "",
-            approval,
-          }
-        })
-      },
+      ...approvals.methods,
       evaluateAgentAction: () => ({
         outcome: PolicyOutcome.REQUIRE_HUMAN_APPROVAL,
       }),
@@ -1104,9 +705,6 @@ export const createDemoFallbackClients = (
         const seeded = visibleCollections(req.tenantIds)
         const workItems = seeded.workItems.map(toWorkItemProto)
         const alarms = seeded.alarms
-        const approvals = seeded.approvals.map((apr) =>
-          localApprovals.get(apr.id)!,
-        )
         const cfsHealth = [
           create(CfsHealthSummarySchema, {
             tenantId: DEMO_IDS.tenantFjordBank,
@@ -1137,7 +735,7 @@ export const createDemoFallbackClients = (
           cursors,
           workItems,
           alarms,
-          approvals,
+          approvals: approvals.snapshot(seeded.tenants),
           cfsHealth,
           consistency: {
             storeEpochId: DEMO_STORE_EPOCH_ID,
@@ -1180,7 +778,7 @@ export const createDemoFallbackClients = (
           spicedbZedToken: `zed-${100 + i}`,
           opaDecisionId: `opa-dec-${200 + i}`,
           decryptedForensicPayloadJson:
-            req.tenantId === DEMO_IDS.tenantNordicDefense && !hasGrant()
+            !roleFor(req.tenantId)
               ? ""
               : JSON.stringify({ seq: i + 1, verified: true }),
         }))

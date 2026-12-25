@@ -328,8 +328,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     await setupTestSessionWithClients(null)
     for (const role of ["msp_operator", "client_approver"]) {
       const persona = PERSONA_PRESETS.find((p) => p.role === role)!
-      if (role === "client_approver")
-        await switchActivePersonaAndPurgeCaches(persona)
+      await switchActivePersonaAndPurgeCaches(persona)
       const mounted = await mountAppAt("/portal")
       const { host } = mounted
       const button = (text: string) =>
@@ -337,6 +336,8 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
           (b) => b.textContent === text,
         )
       try {
+        if (role === "msp_operator")
+          await selectTargetTenant(host, DEMO_IDS.tenantFjordBank, "Organization")
         await waitFor(() =>
           expect(host.textContent).toContain("argocd.rollbackToRevision"),
         )

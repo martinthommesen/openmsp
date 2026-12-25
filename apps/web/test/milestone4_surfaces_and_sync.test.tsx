@@ -69,6 +69,7 @@ import {
   cleanupTestSession,
   createTestRoot,
   mountAppAt,
+  selectTargetTenant,
   setupTestSessionWithClients,
 } from "./workspace"
 
@@ -1396,12 +1397,12 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
   it("isolates portal drafts by organization", async () => {
     await setupTestSessionWithClients(null)
     const { host } = await mountAppAt("/portal")
-    await waitForText(host, "Organization")
-    const openSupportBtn2 = Array.from(host.querySelectorAll("button")).find(
+    await selectTargetTenant(host, DEMO_IDS.tenantFjordBank, "Organization")
+    const openSupport = Array.from(host.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Open a ticket",
     )!
     await act(async () => {
-      openSupportBtn2.click()
+      openSupport.click()
     })
     const orgDraftInput = host.querySelector<HTMLInputElement>(
       'input[placeholder="API gateway timeout in staging"]',
@@ -1411,21 +1412,15 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     })
     expect(orgDraftInput.value).toBe("FjordBank-only private draft")
 
-    const orgLabel = Array.from(host.querySelectorAll("label")).find(
-      (l) => l.textContent?.trim() === "Organization",
-    )
-    const orgSelect = orgLabel?.htmlFor
-      ? (document.getElementById(orgLabel.htmlFor) as HTMLSelectElement | null)
-      : null
-    expect(orgSelect).not.toBeNull()
-    await act(async () => {
-      orgSelect!.value = DEMO_IDS.tenantOsloLogistics
-      orgSelect!.dispatchEvent(new Event("change", { bubbles: true }))
-    })
+    await selectTargetTenant(host, DEMO_IDS.tenantOsloLogistics, "Organization")
     const orgDraftAfterSwitch = host.querySelector<HTMLInputElement>(
       'input[placeholder="API gateway timeout in staging"]',
     )!
     expect(orgDraftAfterSwitch.value).toBe("")
+    await selectTargetTenant(host, DEMO_IDS.tenantFjordBank, "Organization")
+    expect(host.querySelector<HTMLInputElement>(
+      'input[placeholder="API gateway timeout in staging"]',
+    )?.value).toBe("FjordBank-only private draft")
   })
 
   it("expires an aggregate operator session on remote logout and offers recovery when bootstrap fails", async () => {
