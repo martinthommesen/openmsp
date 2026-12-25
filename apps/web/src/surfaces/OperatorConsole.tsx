@@ -19,7 +19,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import React, { useEffect, useId, useMemo, useRef, useState } from "react"
 
 import { AgentActivity } from "../components/AgentActivity"
-import { TriageQueue, severityTone } from "../components/TriageQueue"
+import { TriageQueue } from "../components/TriageQueue"
+import { PriorityBadge, priorityRank, SeverityBadge } from "../components/TicketStatus"
 import { SlaStatus } from "../components/SlaStatus"
 import { ui } from "../components/workspace.styles"
 import { TopologyImpact } from "../components/TopologyImpact"
@@ -33,6 +34,8 @@ import { isAccessRequest, sameRevision, useApprovalClock, deadline } from "../ru
 import { useShellContext } from "../router"
 import {
   type ApprovalRow,
+  type WorkItemRow,
+  workItemStateLabel,
   alarmsCollection,
   approvalsCollection,
   isTerminalWorkItemState,
@@ -120,6 +123,25 @@ const styles = stylex.create({
     fontWeight: 550,
     color: tokens.criticalText,
   },
+  ticketSummary: {
+    minInlineSize: 0,
+    display: "grid",
+    gap:"0.375rem",
+    overflowWrap: "anywhere",
+  },
+  ticketTitle:{
+    fontSize:"1rem",
+    lineHeight:1.4,
+    textWrap:"pretty",
+    fontWeight:600,
+  },
+  ticketContext:{
+    color:tokens.textSecondary,
+    fontSize:"0.8125rem",
+    lineHeight:1.5,
+    gap:"0.375rem 0.625rem",
+    overflowWrap:"anywhere",
+  },
   timelineList: {
     display: "flex",
     flexDirection: "column",
@@ -140,13 +162,14 @@ const styles = stylex.create({
   },
   timelineMeta: {
     display: "flex",
+    flexWrap: "wrap",
+    overflowWrap: "anywhere",
     alignItems: "center",
     justifyContent: "space-between",
     gap: "0.5rem",
-    fontSize: "0.6875rem",
+    fontSize: "0.75rem",
     color: tokens.textSecondary,
   },
-
 })
 
 const visibilityLabel = (v: VisibilityTier) => {
@@ -155,13 +178,48 @@ const visibilityLabel = (v: VisibilityTier) => {
   return "Public Requester"
 }
 
-export function OperatorConsole(props?: {
-  readonly initialSelectedItemId?: string
-  readonly initialSearchQuery?: string
-  readonly onSearchSync?: (next: {
-    readonly q: string
-    readonly item: string
-  }) => void
+export type QueueSearch = { q?: string; item?: string }
+
+function matchesFilter(item: WorkItemRow, query: string) {
+  const needle = query.trim().toLowerCase()
+  return (
+    !needle ||
+    [item.displayKey, item.title, item.primaryResourceUri].some((field) =>
+      field.toLowerCase().includes(needle),
+    )
+  )
+}
+
+// Keep the automatic selection stable as new incidents arrive. An
+// explicit link can only open that ticket, even while the queue loads.
+function useQueueSelection(items: WorkItemRow[], requestedId?: string) {
+  const [implicitId, setImplicitId] = useState<string>()
+  const selected = useMemo(() => {
+    if (requestedId) return items.find((item) => item.id === requestedId)
+    let candidate = items[0]
+    for (const item of items) {
+      if (item.id === implicitId) return item
+      if (
+        !candidate ||
+        (priorityRank(item.priority) ?? Infinity) <
+          (priorityRank(candidate.priority) ?? Infinity)
+      ) {
+        candidate = item
+      }
+    }
+    return candidate
+  }, [items, requestedId, implicitId])
+  const nextId = requestedId ? undefined : selected?.id
+  useEffect(() => setImplicitId(nextId), [nextId])
+  return selected
+}
+
+export function OperatorConsole({
+  search,
+  onSearchChange,
+}: {
+  readonly search: QueueSearch
+  readonly onSearchChange: (next: QueueSearch) => void
 }) {
   const queryClient = useQueryClient()
   const {
@@ -184,15 +242,7 @@ export function OperatorConsole(props?: {
 
   const quorumSectionRef = useRef<HTMLElement | null>(null)
 
-  const [searchFilter, setSearchFilter] = useState<string>(
-    props?.initialSearchQuery ?? "",
-  )
-  const [selectedWorkItemId, setSelectedWorkItemId] = useState<string>(
-    props?.initialSelectedItemId ?? "",
-  )
-  const [explicitRouteItemId, setExplicitRouteItemId] = useState<string | null>(
-    props?.initialSelectedItemId ?? null,
-  )
+  const searchFilter = search.q ?? ""
   const [liveStatus, setLiveStatus] = useState<string>("")
   const [slaNowMs, setSlaNowMs] = useState<number>(() => Date.now())
 
@@ -200,8 +250,7 @@ export function OperatorConsole(props?: {
     useState<ApprovalRow | null>(null)
   const [modifiedPayloadDraft, setModifiedPayloadDraft] = useState("")
   const amendSubmitting =
-    !!pinnedModifyApproval &&
-    decisions.pending(pinnedModifyApproval.id)
+    !!pinnedModifyApproval && decisions.pending(pinnedModifyApproval.id)
   const [amendError, setAmendError] = useState("")
 
   const [traceId, setTraceId] = useState("")
@@ -255,47 +304,15 @@ export function OperatorConsole(props?: {
     })
   }, [liveWorkItems, selectedTenantId, persona])
 
-  // W19: Synchronize route query & Command Palette selection cleanly, clearing incompatible filters!
-  useEffect(() => {
-    if (props?.initialSearchQuery !== undefined) {
-      setSearchFilter(props.initialSearchQuery)
-    }
-  }, [props?.initialSearchQuery])
-
-  useEffect(() => {
-    if (!props?.initialSelectedItemId) {
-      setExplicitRouteItemId(null)
-      return
-    }
-    const targetId = props.initialSelectedItemId
-    setSelectedWorkItemId(targetId)
-    setExplicitRouteItemId(targetId)
-
-    // If the target item exists in authorized scope but is hidden by current local searchFilter, clear it!
-    const inScope = scopeAuthorizedItems.find((w) => w.id === targetId)
-    if (inScope && searchFilter.trim() !== "") {
-      const needle = searchFilter.trim().toLowerCase()
-      const matchesCurrentFilter =
-        `${inScope.displayKey} ${inScope.title} ${inScope.primaryResourceUri}`
-          .toLowerCase()
-          .includes(needle)
-      if (!matchesCurrentFilter) {
-        setSearchFilter("")
-      }
-    }
-  }, [props?.initialSelectedItemId, scopeAuthorizedItems])
-
-  const filteredItems = useMemo(() => {
-    const needle = searchFilter.trim().toLowerCase()
-    if (needle === "") {
-      return scopeAuthorizedItems
-    }
-    return scopeAuthorizedItems.filter((item) =>
-      `${item.displayKey} ${item.title} ${item.primaryResourceUri}`
-        .toLowerCase()
-        .includes(needle),
-    )
-  }, [scopeAuthorizedItems, searchFilter])
+  const filteredItems = useMemo(
+    () =>
+      searchFilter.trim()
+        ? scopeAuthorizedItems.filter((item) =>
+            matchesFilter(item, searchFilter),
+          )
+        : scopeAuthorizedItems,
+    [scopeAuthorizedItems, searchFilter],
+  )
 
   const hasRunningSla = useMemo(
     () =>
@@ -325,21 +342,21 @@ export function OperatorConsole(props?: {
     }
   }, [hasRunningSla])
 
+  const activeWorkItem = useQueueSelection(filteredItems, search.item)
   const explicitTargetMissing =
-    explicitRouteItemId !== null &&
-    explicitRouteItemId !== "" &&
-    syncStatus.status !== "LOADING" &&
-    !filteredItems.some((w) => w.id === explicitRouteItemId)
+    search.item && !activeWorkItem && syncStatus.status !== "LOADING"
 
-  const activeWorkItem = explicitTargetMissing
-    ? undefined
-    : (filteredItems.find((w) => w.id === selectedWorkItemId) ??
-      filteredItems[0])
+  function selectWorkItem(item: string) {
+    onSearchChange({ ...(searchFilter && { q: searchFilter }), item })
+  }
 
-  const selectWorkItem = (itemId: string) => {
-    setSelectedWorkItemId(itemId)
-    setExplicitRouteItemId(null)
-    props?.onSearchSync?.({ q: searchFilter, item: itemId })
+  function filterQueue(q: string) {
+    const keepSelection =
+      search.item && activeWorkItem && matchesFilter(activeWorkItem, q)
+    onSearchChange({
+      ...(q && { q }),
+      ...(keepSelection && { item: search.item }),
+    })
   }
 
   const defaultNoteVisibility =
@@ -361,10 +378,7 @@ export function OperatorConsole(props?: {
     if (persona.role === "client_requester") {
       return VisibilityTier.PUBLIC_REQUESTER
     }
-    if (
-      !isMspRole(persona.role) &&
-      candidate === VisibilityTier.MSP_INTERNAL
-    ) {
+    if (!isMspRole(persona.role) && candidate === VisibilityTier.MSP_INTERNAL) {
       return VisibilityTier.TENANT_INTERNAL
     }
     return candidate
@@ -416,8 +430,7 @@ export function OperatorConsole(props?: {
     (apr) => apr.status !== "PENDING" || isAccessRequest(apr),
   )
   const approvalNow = useApprovalClock(proposals)
-  const canEdit =
-    isMspRole(persona.role) || persona.role === "client_admin"
+  const canEdit = isMspRole(persona.role) || persona.role === "client_admin"
   const editable =
     pinnedModifyApproval &&
     canEdit &&
@@ -472,6 +485,7 @@ export function OperatorConsole(props?: {
             !res.workItem ||
             res.workItem.id !== target.id ||
             res.workItem.tenantId !== target.tenantId ||
+            res.workItem.version <= target.version ||
             !res.workItem.lifecycleState
           )
             throw new Error(
@@ -485,7 +499,9 @@ export function OperatorConsole(props?: {
       )
       if (!updated) return
       setLiveStatus(
-        target.displayKey + " transitioned to " + updated.lifecycleState,
+        target.displayKey +
+          " is now " +
+          workItemStateLabel(updated.lifecycleState),
       )
       await queryClient.invalidateQueries({
         queryKey: [
@@ -658,13 +674,10 @@ export function OperatorConsole(props?: {
         {explicitTargetMissing ? (
           <InlineAlert
             tone="warning"
-            message={`Requested work item ${explicitRouteItemId} is unavailable in the current tenant or filter scope.`}
-            onDismiss={() => {
-              setExplicitRouteItemId(null)
-              if (filteredItems[0]) {
-                selectWorkItem(filteredItems[0].id)
-              }
-            }}
+            message={`Requested work item ${search.item} is unavailable in the current tenant or filter scope.`}
+            onDismiss={() =>
+              onSearchChange(searchFilter ? { q: searchFilter } : {})
+            }
           />
         ) : null}
 
@@ -704,19 +717,12 @@ export function OperatorConsole(props?: {
                 htmlFor={searchInputId}
                 {...stylex.props(styles.filterField)}
               >
-                <span>Filter incidents &amp; service orders</span>
+                <span>Filter work items</span>
                 <input
                   id={searchInputId}
                   type="search"
                   value={searchFilter}
-                  onChange={(e) => {
-                    const nextQ = e.target.value
-                    setSearchFilter(nextQ)
-                    props?.onSearchSync?.({
-                      q: nextQ,
-                      item: selectedWorkItemId,
-                    })
-                  }}
+                  onChange={(e) => filterQueue(e.target.value)}
                   placeholder="Filter by display key, summary, or SID URI"
                   {...stylex.props(ui.field, ui.full)}
                 />
@@ -762,6 +768,24 @@ export function OperatorConsole(props?: {
                           nowMs={slaNowMs}
                         />
                       ))}
+                </div>
+              </div>
+              <div {...stylex.props(styles.ticketSummary)}>
+                <strong {...stylex.props(styles.ticketTitle)}>
+                  {activeWorkItem.title}
+                </strong>
+                <div {...stylex.props(ui.actions, styles.ticketContext)}>
+                  <span>
+                    {tenantNameById.get(activeWorkItem.tenantId) ??
+                      activeWorkItem.tenantId}
+                  </span>
+                  <span>
+                    {workItemStateLabel(activeWorkItem.lifecycleState)}
+                  </span>
+                  <PriorityBadge priority={activeWorkItem.priority} />
+                  {activeWorkItem.kind !== WorkItemKind.SERVICE_ORDER && (
+                    <SeverityBadge severity={activeWorkItem.severity} />
+                  )}
                 </div>
               </div>
               {activeWorkItem.descriptionMd.trim() && (
@@ -835,10 +859,9 @@ export function OperatorConsole(props?: {
                     {activeAlarms.map((al) => (
                       <div key={al.id} {...stylex.props(styles.timelineCard)}>
                         <div {...stylex.props(styles.timelineMeta)}>
+                          <span>ALM-{al.id.slice(-6).toUpperCase()}</span>
+                          <SeverityBadge severity={al.severity} />
                           <span>{al.probableCause}</span>
-                          <StatusBadge tone={severityTone(al.severity)}>
-                            ALM-{al.id.slice(-6).toUpperCase()}
-                          </StatusBadge>
                         </div>
                         <span>{al.specificProblem}</span>
                       </div>
@@ -1074,8 +1097,8 @@ export function OperatorConsole(props?: {
               <code {...stylex.props(styles.inlineCode)}>
                 {pinnedModifyApproval.currentPayloadJcsSha256.slice(0, 16)}...
               </code>
-              ). Saving clears all votes. Another reviewer must approve the changes.
-              Keep the same target and expected revision.
+              ). Saving clears all votes. Another reviewer must approve the
+              changes. Keep the same target and expected revision.
             </p>
           ) : null}
           <label htmlFor={modifyPayloadId} {...stylex.props(ui.label)}>
@@ -1122,9 +1145,7 @@ export function OperatorConsole(props?: {
               variant="primary"
               disabled={!amendValidation.valid || amendSubmitting || staleDraft}
             >
-              {amendSubmitting
-                ? "Saving changes..."
-                : "Save and reset votes"}
+              {amendSubmitting ? "Saving changes..." : "Save and reset votes"}
             </Button>
             <Button
               onClick={() => {

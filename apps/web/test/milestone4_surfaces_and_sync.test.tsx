@@ -1611,6 +1611,54 @@ describe("Milestone 4 & v1.0.1 GA Web Runtime: OIDC PKCE, Multi-Tab Epoch Sync, 
     expect(tbodyRows[1]!.getAttribute("aria-selected")).toBe("true")
     expect(document.activeElement).toBe(tbodyRows[1]!)
 
+    // A user filter supersedes an excluded selection. A later history
+    // entry that omits both keys must reset both, even with no new data.
+    const filter = host.querySelector<HTMLInputElement>(
+      "main input[type=search]",
+    )!
+    await act(async () => {
+      setNativeInputValue(filter, "no matching work item")
+    })
+    await waitForText(host, "No matching work items")
+    expect(router.state.location.search).toEqual({ q: "no matching work item" })
+    expect(host.textContent).not.toContain(
+      "is unavailable in the current tenant",
+    )
+    const setPriority = (item: WorkItemRow, priority: number) =>
+      workItemsCollection.update(item.id, (draft) => {
+        draft.priority = priority
+      })
+    const incident = workItemsCollection.get(DEMO_IDS.workItemFjordBank1042)!
+    const order = workItemsCollection.get(DEMO_IDS.workItemOsloOrder2018)!
+    await act(async () => {
+      setPriority(order, 0)
+      setPriority(incident, 1)
+      await router.navigate({ to: "/triage", search: {} })
+    })
+    expect(filter.value).toBe("")
+    expect(host.querySelectorAll("tbody tr").length).toBeGreaterThanOrEqual(2)
+
+    // The initial ticket follows the priority sort. A missing proto3
+    // priority sorts last in either direction. A live update must not
+    // move the agent to another ticket mid-draft.
+    const queue = () => Array.from(host.querySelectorAll("tr[aria-selected]"))
+    const prioritySort = Array.from(
+      host.querySelectorAll<HTMLButtonElement>("thead th button"),
+    ).find((button) => button.textContent?.includes("Priority"))!
+    expect(queue()[0]?.textContent).toContain(incident.displayKey)
+    expect(queue()[0]?.getAttribute("aria-selected")).toBe("true")
+    expect(queue().at(-1)?.textContent).toContain(order.displayKey)
+    expect(host.textContent).not.toContain("P0")
+    await act(async () => {
+      prioritySort.click()
+    })
+    expect(queue().at(-1)?.textContent).toContain(order.displayKey)
+    await act(async () => {
+      setPriority(order, 1)
+      setPriority(incident, 4)
+    })
+    expect(host.textContent).toContain("FB-INC-1042 Timeline")
+
     // W19: Unavailable target item shows explicit warning banner
     await act(async () => {
       await router.navigate({

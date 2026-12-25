@@ -1,4 +1,4 @@
-import { SeverityLevel, WorkItemKind } from "@openmsp/rpc-contracts"
+import { WorkItemKind } from "@openmsp/rpc-contracts"
 import {
   ResponsiveTableRegion,
   SortableTh,
@@ -33,6 +33,7 @@ import {
   type WorkItemRow,
 } from "../runtime/openmsp_data"
 import { nextDeadlineSeconds } from "../runtime/sla"
+import { PriorityBadge, priorityRank } from "./TicketStatus"
 import { SlaStatus } from "./SlaStatus"
 import { ui } from "./workspace.styles"
 
@@ -103,9 +104,9 @@ const styles = stylex.create({
     color: tokens.textSecondary,
     display: { default: "table-cell", [NARROW]: "block" },
   },
-  columnKey: { width: "15%" },
-  columnPriority: { width: "12%" },
-  columnSummary: { width: "24%" },
+  columnKey: { width: "14%" },
+  columnPriority: { width: "11%" },
+  columnSummary: { width: "26%" },
   columnTenant: { width: "12%" },
   columnType: { width: "11%" },
   columnState: { width: "13%" },
@@ -120,14 +121,6 @@ const Clock = React.createContext(0)
 
 function SlaCell({ item }: { readonly item: WorkItemRow }) {
   return <SlaStatus timer={item.slaTimers[0]} nowMs={React.useContext(Clock)} />
-}
-
-export const severityTone = (sev: SeverityLevel) => {
-  if (sev === SeverityLevel.CRITICAL || sev === SeverityLevel.MAJOR)
-    return "critical" as const
-  if (sev === SeverityLevel.MINOR || sev === SeverityLevel.WARNING)
-    return "warning" as const
-  return "healthy" as const
 }
 
 export function TriageQueue({
@@ -182,14 +175,12 @@ export function TriageQueue({
         sortingFn: (a, b) =>
           collator.compare(a.original.displayKey, b.original.displayKey),
       }),
-      columnHelper.accessor("priority", {
+      columnHelper.accessor((row) => priorityRank(row.priority), {
+        id: "priority",
         header: "Priority",
         sortingFn: "basic",
-        cell: (info) => (
-          <StatusBadge tone={severityTone(info.row.original.severity)}>
-            P{info.getValue()}
-          </StatusBadge>
-        ),
+        sortUndefined: "last",
+        cell: (info) => <PriorityBadge priority={info.row.original.priority} />,
       }),
       columnHelper.accessor("title", {
         header: "Summary",
@@ -260,8 +251,11 @@ export function TriageQueue({
       const next = typeof updater === "function" ? updater(sorting) : updater
       setSorting(next)
       if (next[0]) {
+        const { id, desc } = next[0]
+        const column = table.getColumn(id)?.columnDef.header ?? id
+        const order = desc ? "descending" : "ascending"
         setLiveStatus(
-          `Sorted triage queue by ${table.getColumn(next[0].id)?.columnDef.header ?? next[0].id}, ${next[0].desc ? "descending" : "ascending"}, ${filteredItems.length} rows`,
+          `Sorted by ${column}, ${order}, ${filteredItems.length} rows`,
         )
       }
     },
@@ -409,7 +403,7 @@ export function TriageQueue({
             {...stylex.props(styles.table)}
           >
             <VisuallyHidden as="caption" id={tableCaptionId}>
-              Cross-tenant incident and service order triage queue
+              Triage queue
             </VisuallyHidden>
             <colgroup>
               <col {...stylex.props(styles.columnKey)} />

@@ -1,4 +1,5 @@
 import { isMspRole } from "./runtime/persona"
+import type { QueueSearch } from "./surfaces/OperatorConsole"
 import {
   type TenantDirectory,
   useTenantDirectory,
@@ -618,9 +619,8 @@ function TriageRouteView() {
   const search = triageRoute.useSearch()
   return (
     <OperatorConsole
-      initialSearchQuery={search.q}
-      initialSelectedItemId={search.item}
-      onSearchSync={(next) => {
+      search={search}
+      onSearchChange={(next) => {
         void navigate({
           to: "/triage",
           search: next,
@@ -632,7 +632,8 @@ function TriageRouteView() {
 }
 
 function IndexRouteView() {
-  return <OperatorConsole />
+  const [search, setSearch] = useState<QueueSearch>({})
+  return <OperatorConsole search={search} onSearchChange={setSearch} />
 }
 
 function OnCallRouteView() {
@@ -687,7 +688,7 @@ export const triageRoute = createRoute({
   path: "/triage",
   validateSearch: (
     raw: Record<string, unknown>,
-  ): { q?: string; item?: string } => ({
+  ): QueueSearch => ({
     ...(typeof raw["q"] === "string" ? { q: raw["q"] } : {}),
     ...(typeof raw["item"] === "string" ? { item: raw["item"] } : {}),
   }),

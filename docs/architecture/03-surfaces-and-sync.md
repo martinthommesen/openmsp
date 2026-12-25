@@ -41,6 +41,10 @@
 
 The header selects the global tenant. A workspace in aggregate view offers a separate target for tenant operations. Switching the global selection to one tenant also scopes the workspace. Drafts stay with their originating user and tenant. When the navigation links no longer fit, Menu opens the same controls in a native popover. Escape closes it. Ctrl or Command + K opens the command palette outside other dialogs.
 
+Open `/triage` to start with the highest-priority ticket. P1 is highest. Unranked tickets sort last in either direction. Priority and severity appear separately. Sorting the queue or receiving a new incident keeps the selected ticket open while it still matches the filter.
+
+The `q` parameter filters the display key, summary or SID URI. The `item` parameter opens a specific ticket ID. A link outside the tenant or filter shows a warning and leaves ticket actions unavailable until you choose a row or dismiss the warning. Typing a filter that excludes the selected ticket removes `item`. Back and Forward restore each entry’s filter and explicit selection.
+
 The triage queue uses ticket IDs for both Table and Virtual. Rows are measured as text wraps. The wide table uses sortable column headers. At narrow widths each row stacks and a single Sort by selector exposes the same fields and directions. When a row has focus, J/K or the arrow keys move selection, Enter or Space selects, A acknowledges the selected row and S focuses the approval panel. The queue shows the next outstanding SLA. An active breach takes priority, followed by the nearest running deadline, then paused obligations. The timeline shows all metrics. Sorting by SLA compares the displayed countdown, with completed and missing timers last. Running countdowns measure time to the projected instant. A paused clock shows remaining business time. “Due now” is a local estimate. Only an explicit breach from the server turns the indicator red. The clock pauses rendering in hidden tabs and refreshes from the current instant on return.
 
 ### Ticket visibility and refresh
