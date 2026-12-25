@@ -1,10 +1,5 @@
 import type { WorkItemLink } from "@openmsp/rpc-contracts"
-import type { WorkItemRow } from "./openmsp_data"
-
-export type TicketLabel = Pick<
-  WorkItemRow,
-  "id" | "displayKey" | "tenantId" | "title"
->
+import type { TicketLabel } from "./ticketSearch"
 
 // Read from the active ticket in both directions. On the wire the source
 // always precedes the relationship and the target.
@@ -56,28 +51,4 @@ export function relatedTicket(active: TicketLabel, link: WorkItemLink) {
   )
     throw new Error("Unexpected relationship for this ticket.")
   return { linkId: link.id, label, id, displayKey }
-}
-
-export function candidateTickets(
-  items: readonly TicketLabel[],
-  filter: string,
-) {
-  const text = filter.trim().toLowerCase()
-  const matches: TicketLabel[] = []
-  for (const item of items) {
-    if (
-      !text ||
-      [item.displayKey, item.title, item.id].some((field) =>
-        field.toLowerCase().includes(text),
-      )
-    ) {
-      if (
-        item.displayKey.toLowerCase() === text ||
-        item.id.toLowerCase() === text
-      )
-        matches.unshift(item)
-      else matches.push(item)
-    }
-  }
-  return matches
 }

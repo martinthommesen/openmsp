@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { create } from "@bufbuild/protobuf"
+import { projectWorkItemMutationResponse } from "../src/runtime/openmsp_data"
 import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect"
 import {
   BlueprintKind,
@@ -10,6 +12,8 @@ import {
   TopologyService,
   type CreateWorkItemRequest,
   WorkItemKind,
+  VisibilityTier,
+  WorkItemSchema,
 } from "@openmsp/rpc-contracts"
 import { act } from "react"
 import { afterEach, expect, it } from "vitest"
@@ -172,4 +176,133 @@ it("keeps the draft while subscription and statement refreshes fail independentl
   await press("Refresh services")
   await waitFor(() => expect(button("Place order").disabled).toBe(false))
   expect(select("Related service").value).toBe(mail.sidUri)
+})
+
+it("lets the user review a help suggestion without discarding an order or ticket draft", async () => {
+  const { data, host, input, press, requests } = await portal()
+  const name = () => input("Namespace slug")
+  const intent = () => input("What do you need help with?")
+  const title = () => input("Support Ticket Summary")
+  await act(async () => {
+    setControlValue(name(), "keep-this-name")
+    setControlValue(intent(), "A staging namespace")
+  })
+  await press("Find help")
+  await waitForText(host, "Replace order draft")
+  expect(name().value).toBe("keep-this-name")
+  await press("Open a ticket")
+  await act(async () => setControlValue(title(), "Explicit title"))
+  data.recommendTicket = true
+  await act(async () => setControlValue(intent(), "I cannot connect"))
+  await press("Find help")
+  await waitForText(host, "Contact support.")
+  expect(title().value).toBe("Explicit title")
+  await press("Browse catalog")
+  expect(name().value).toBe("keep-this-name")
+  data.recommendTicket = false
+  await press("Find help")
+  await press("Replace order draft")
+  await waitFor(() => expect(name().value).toBe("prefilled"))
+  await press("Open a ticket")
+  expect(title().value).toBe("Explicit title")
+  expect(requests).toEqual([])
+})
+
+it("prefills a new support draft only once and leaves the other form intact", async () => {
+  const { data, host, input, press } = await portal()
+  data.recommendTicket = true
+  await act(async () =>
+    setControlValue(
+      input("What do you need help with?"),
+      "Can’t reach the gateway",
+    ),
+  )
+  await press("Find help")
+  await waitForText(host, "Support Ticket Summary")
+  const summary = input("Support Ticket Summary")
+  expect(summary.value).toBe("Can’t reach the gateway")
+  await act(async () =>
+    setControlValue(input("What do you need help with?"), "On second thought"),
+  )
+  await press("Find help")
+  await waitForText(host, "Contact support.")
+  expect(summary.value).toBe("Can’t reach the gateway")
+})
+
+it("lists visible tickets in batches and keeps focus after filtering or showing more", async () => {
+  const { host, press, input } = await portal()
+  await act(async () => {
+    for (let n = 1; n <= 12; n++) {
+      await projectWorkItemMutationResponse(
+        create(WorkItemSchema, {
+          id: "portal-" + n,
+          displayKey: "TEST-" + n,
+          title: "Report number " + n,
+          tenantId: tenant,
+          kind: WorkItemKind.TROUBLE_TICKET,
+          version: 1n,
+          visibility:
+            n === 12
+              ? VisibilityTier.MSP_INTERNAL
+              : VisibilityTier.PUBLIC_REQUESTER,
+          lifecycleState: n === 9 ? "RESOLVED" : "OPEN",
+        }),
+      )
+    }
+  })
+  const find = await waitFor(() => input("Find a ticket or order"))
+  const rows = () => Array.from(host.querySelectorAll("li h3"))
+  await act(async () => setControlValue(find, "test-"))
+  expect(rows()).toHaveLength(5)
+  await press("Show 5 more")
+  expect(document.activeElement).toBe(rows()[5])
+  await press("Show 1 more")
+  expect(document.activeElement).toBe(rows()[10])
+  expect(document.activeElement?.textContent).toBe("Report number 9")
+  expect(host.textContent).not.toContain("Report number 12")
+  await act(async () => setControlValue(find, "test-1"))
+  expect(rows().map((el) => el.textContent)).toEqual([
+    "Report number 1",
+    "Report number 11",
+    "Report number 10",
+  ])
+  await act(async () => setControlValue(find, "missing"))
+  expect(host.textContent).toContain("No matching tickets or orders.")
+  await press("Clear search")
+  expect(document.activeElement).toBe(find)
+  expect(find.value).toBe("")
+  expect(rows()).toHaveLength(5)
+})
+
+it("replaces the entire help and ticket forms on each organization switch", async () => {
+  await setupTestSessionWithClients(null)
+  const { host } = await mountAppAt("/portal")
+  const { press } = actions(host)
+  const find = (name: string) =>
+    findLabeledControl<HTMLInputElement>(host, name, "input")
+  await press("Open a ticket")
+  const org = findLabeledControl<HTMLSelectElement>(
+    host,
+    "Organization",
+    "select",
+  )
+  const first = org.value
+  const next = Array.from(org.options).find(
+    (o) => o.value && o.value !== first,
+  )!.value
+  await act(async () => {
+    setControlValue(find("What do you need help with?"), "Private question")
+    setControlValue(find("Support Ticket Summary"), "Private draft")
+  })
+  for (const id of [next, first, next]) {
+    await act(async () => setControlValue(org, id))
+    expect(host.querySelectorAll("input[name=intent]")).toHaveLength(1)
+    expect(host.querySelectorAll("input[name=title]")).toHaveLength(1)
+    expect(find("What do you need help with?").value).toBe(
+      id === first ? "Private question" : "",
+    )
+    expect(find("Support Ticket Summary").value).toBe(
+      id === first ? "Private draft" : "",
+    )
+  }
 })

@@ -2,12 +2,8 @@ import { Button, InlineAlert, ModalDialog } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useId, useState } from "react"
-import {
-  candidateTickets,
-  directions,
-  linkRequest,
-  type TicketLabel,
-} from "../runtime/ticketLinks"
+import { directions, linkRequest } from "../runtime/ticketLinks"
+import { candidateTickets, type TicketLabel } from "../runtime/ticketSearch"
 import { CommandForm } from "./CommandForm"
 import { ui } from "./workspace.styles"
 

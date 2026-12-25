@@ -57,6 +57,7 @@ export function usePortalServices(persona: ActivePersona, tenantId: string) {
   return { services, checking, failed: query.isError, refresh, association }
 }
 type Subscriptions = ReturnType<typeof usePortalServices>
+export type ServiceSelection = ReturnType<Subscriptions["association"]>
 
 export function ServiceAssociation({
   label,
@@ -65,7 +66,7 @@ export function ServiceAssociation({
   onChange,
 }: {
   label: string
-  selection: ReturnType<Subscriptions["association"]>
+  selection: ServiceSelection
   disabled: boolean
   onChange: (uri: string) => void
 }) {
@@ -131,7 +132,9 @@ export function SubscriptionList({
   return (
     <>
       <div {...stylex.props(ui.panelHeader)}>
-        <h2 {...stylex.props(ui.heading)}>Subscribed services</h2>
+        <h2 id="portal-services" tabIndex={-1} {...stylex.props(ui.heading)}>
+          Subscribed services
+        </h2>
         <Button compact disabled={checking} onClick={refresh}>
           {checking ? "Checking services…" : "Refresh services"}
         </Button>

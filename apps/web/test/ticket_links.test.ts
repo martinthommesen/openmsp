@@ -4,11 +4,11 @@ import { expect, it } from "vitest"
 import { createDemoFallbackClients } from "../src/runtime/demo_fixtures"
 import { PERSONA_PRESETS } from "../src/runtime/openmsp_data"
 import {
-  candidateTickets,
   directions,
   linkRequest,
   relatedTicket,
 } from "../src/runtime/ticketLinks"
+import { candidateTickets } from "../src/runtime/ticketSearch"
 
 const lead = PERSONA_PRESETS.find((p) => p.role === "msp_lead")!
 const requester = PERSONA_PRESETS.find((p) => p.role === "client_requester")!

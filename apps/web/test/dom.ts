@@ -47,7 +47,7 @@ export function setControlValue(
 export function waitForText(
   host: HTMLElement,
   expected: string,
-  timeout = 2000,
+  timeout?: number,
 ) {
   return waitFor(() => expect(host.textContent).toContain(expected), timeout)
 }

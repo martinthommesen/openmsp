@@ -18,10 +18,12 @@ type Field = HTMLInputElement | HTMLTextAreaElement
 
 type Props = {
   label: string
+  name?: string
+  disabled?: boolean
   value: string
   onChange: (value: string) => void
   announce: (message: string) => void
-  kind?: "text" | "url" | "json"
+  kind?: "text" | "url" | "json" | "identifier"
   hint?: string | undefined
   placeholder?: string | undefined
   optional?: boolean
@@ -30,11 +32,13 @@ type Props = {
 
 export function ValidatedField({
   label,
+  name,
+  disabled,
   value,
   onChange,
   announce,
   hint,
-  kind = "text",
+  kind = "identifier",
   optional,
   problem,
   placeholder,
@@ -62,12 +66,14 @@ export function ValidatedField({
 
   const control = {
     id,
+    name,
+    disabled,
     value,
     required: !optional,
     placeholder,
-    spellCheck: false,
-    autoCapitalize: "none",
-    autoCorrect: "off",
+    ...(kind === "text"
+      ? {}
+      : { spellCheck: false, autoCapitalize: "none", autoCorrect: "off" }),
     ref: (el: Field | null) => {
       field.current = el
     },
@@ -108,7 +114,7 @@ export function ValidatedField({
       ) : (
         <input
           {...control}
-          type={kind}
+          type={kind === "identifier" ? "text" : kind}
           {...stylex.props(ui.field, ui.full, styles.input)}
         />
       )}

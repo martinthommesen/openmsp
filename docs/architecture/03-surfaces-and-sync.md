@@ -84,6 +84,10 @@ Choose **Link ticket**, pick a relationship, then search for another visible tic
 
 Choose an organization, then **Open a ticket**. Enter a summary, add the impact and affected service if known, then choose **Create Support Ticket**. If submission fails, the form keeps the draft. Retry without changing the details to reuse the request key. Switching organizations cancels the pending browser request. The server might already have accepted it. Return to the same organization and check **Tickets and orders** before changing the draft.
 
+**Find help** can suggest an article, a ticket or an order. A suggestion can prefill a blank form. It leaves an existing ticket draft alone. **Keep draft** keeps your order details. **Replace order draft** fills in the suggested order and clears the optional service link. Review the fields before submitting. You can switch between **Browse catalog** and **Open a ticket** without losing entries for the same offering. Changing organizations closes the order form. Save any needed order details before switching.
+
+**Tickets and orders** puts your last submitted item first, then shows active requests before finished ones. Lists with more than five entries let you search by key, title or ID. An exact key or ID appears first. **Show more** moves keyboard focus to the first additional entry. **History** shows updates and notes. **Files** shows available attachments and actions. For eligible roles, **Usage and SLA** shows the latest statement with its revision and digest under **Statement details**.
+
 ### Ticket visibility and refresh
 
 A requester sees public tickets they own or can view through a work item grant in their organization. A grant cannot make an internal ticket public. The ticket list, individual lookup and initial sync snapshot enforce the same visibility rules. The portal keeps its last complete list if a refresh stops early, repeats an item or changes the total between pages. Select **Refresh** to try again.

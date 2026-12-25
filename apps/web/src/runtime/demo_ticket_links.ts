@@ -9,7 +9,8 @@ import {
 } from "@openmsp/rpc-contracts"
 import type { DemoCommand } from "./demo_commands"
 import { isWorkspaceEligibleRole, type OidcPersonaRole } from "./persona"
-import { relationships, type TicketLabel } from "./ticketLinks"
+import { relationships } from "./ticketLinks"
+import type { TicketLabel } from "./ticketSearch"
 
 export function demoTicketLinks(
   roleFor: (tenant: string) => OidcPersonaRole | undefined,

@@ -21,7 +21,7 @@ import {
 } from "../runtime/alarmActions"
 import { alarmsCollection, type AlarmRow } from "../runtime/openmsp_data"
 import { isWorkspaceEligibleRole } from "../runtime/persona"
-import type { TicketLabel } from "../runtime/ticketLinks"
+import type { TicketLabel } from "../runtime/ticketSearch"
 import { eventTime } from "../runtime/time"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { CommandReview } from "./CommandReview"

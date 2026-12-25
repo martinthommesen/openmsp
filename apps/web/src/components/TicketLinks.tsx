@@ -11,8 +11,8 @@ import { isStaleReview, runWithResilientRpc } from "../runtime/openmsp_data"
 import {
   relatedTicket,
   type linkRequest,
-  type TicketLabel,
 } from "../runtime/ticketLinks"
+import type { TicketLabel } from "../runtime/ticketSearch"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { CommandReview } from "./CommandReview"
 import { LinkTicketDialog } from "./LinkTicketDialog"
