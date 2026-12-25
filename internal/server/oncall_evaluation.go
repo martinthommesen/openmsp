@@ -11,6 +11,7 @@ import (
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/sla"
+	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -70,43 +71,76 @@ func (s *State) autoTriggerOnCallForSLAEvents(ctx context.Context, events []sla.
 	return result
 }
 
+type pagingTarget struct {
+	ticket *v1.WorkItem
+	alarm  *v1.Alarm
+}
+
+var errInactiveTarget = errors.New("a page requires an open ticket and an active alarm when specified")
+
+func (p pagingTarget) active() bool {
+	return (p.ticket == nil || !sla.IsTerminal(p.ticket.LifecycleState)) &&
+		(p.alarm == nil || p.alarm.AlarmState != v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_CLEARED)
+}
+
+func (p pagingTarget) visibility() v1.VisibilityTier {
+	if p.ticket.GetVisibility() == v1.VisibilityTier_VISIBILITY_TIER_UNSPECIFIED {
+		return v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL
+	}
+	return p.ticket.Visibility
+}
+
+func (s *State) pagingTargetLocked(tenant, ticketID, alarmID string) (pagingTarget, error) {
+	var p pagingTarget
+	if ticketID != "" {
+		p.ticket = s.workItems[ticketID]
+		if p.ticket == nil || p.ticket.TenantId != tenant {
+			return pagingTarget{}, pgx.ErrNoRows
+		}
+	}
+	if alarmID != "" {
+		p.alarm = s.alarms[alarmID]
+		if p.alarm == nil || p.alarm.TenantId != tenant || p.alarm.WorkItemId != ticketID {
+			return pagingTarget{}, pgx.ErrNoRows
+		}
+	}
+	return p, nil
+}
+
+func (s *State) pagingTarget(ctx context.Context, sess postgres.SessionContext, tenant, ticketID, alarmID string) (pagingTarget, error) {
+	if s.PGStore != nil {
+		wi, al, err := s.PGStore.LockPagingTargets(ctx, sess, tenant, ticketID, alarmID)
+		return pagingTarget{wi, al}, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	target, err := s.pagingTargetLocked(tenant, ticketID, alarmID)
+	if err != nil {
+		return pagingTarget{}, err
+	}
+	return pagingTarget{proto.CloneOf(target.ticket), proto.CloneOf(target.alarm)}, nil
+}
+
 // A page decision is acknowledged in the same transaction as the page,
 // audit entry, workflow start and notification. Reload the source under
 // a lock so a delayed retry cannot page a ticket that was already closed.
 func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelivery) error {
-	var wi *v1.WorkItem
-	var alarm *v1.Alarm
-	var policies []*v1.EscalationPolicy
-	if s.PGStore != nil {
-		sess := s.pagingSession(tenant)
-		var err error
-		wi, alarm, err = s.PGStore.LockPagingTargets(ctx, sess, tenant, d.Ticket, d.Alarm)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-	} else {
-		s.mu.RLock()
-		if item := s.workItems[d.Ticket]; item != nil && item.TenantId == tenant {
-			wi = proto.Clone(item).(*v1.WorkItem)
-		}
-		if a := s.alarms[d.Alarm]; a != nil && a.TenantId == tenant {
-			alarm = proto.Clone(a).(*v1.Alarm)
-		}
-		s.mu.RUnlock()
-	}
-	if d.Ticket != "" && wi == nil || wi != nil && sla.IsTerminal(wi.LifecycleState) {
+	target, err := s.pagingTarget(ctx, s.pagingSession(tenant), tenant, d.Ticket, d.Alarm)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	if !target.active() {
+		return nil
+	}
+	wi, alarm := target.ticket, target.alarm
+	var policies []*v1.EscalationPolicy
 	priority := wi.GetPriority()
 	summary, reason := "", ""
 	switch {
 	case d.Alarm != "":
-		if alarm.GetWorkItemId() != d.Ticket {
-			return nil
-		}
 		priority = alarmPagePriority(alarm)
 		if priority == 0 {
 			return nil
@@ -128,7 +162,6 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 		reason = fmt.Sprintf("auto_priority_p%d", priority)
 	}
 	if s.PGStore != nil {
-		var err error
 		policies, err = s.PGStore.ListEscalationPolicies(ctx, s.pagingSession(tenant), tenant, "")
 		if err != nil {
 			return err
@@ -161,6 +194,9 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 		return nil
 	}
 	cp := &ControlPlaneServer{State: s}
-	_, _, err := cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, selected, 0, d.Ticket, d.Alarm, wi.GetVisibility(), summary, reason)
+	_, _, err = cp.triggerIncidentPageInternal(ctx, CallerPrincipal{SubjectID: d.Actor, Role: d.Role}, tenant, selected, 0, d.Ticket, d.Alarm, target.visibility(), summary, reason)
+	if errors.Is(err, errInactiveTarget) {
+		return nil
+	}
 	return err
 }

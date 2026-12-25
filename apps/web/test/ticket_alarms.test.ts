@@ -5,6 +5,8 @@ import {
   DEMO_IDS,
   SyncCollection,
   SeverityLevel,
+  WorkItemKind,
+  VisibilityTier,
 } from "@openmsp/rpc-contracts"
 import { expect, it } from "vitest"
 import { alarmRequest, confirmedAlarm } from "../src/runtime/alarmActions"
@@ -150,4 +152,93 @@ it("requires an explicit action and a complete receipt matching the reviewed row
     operations.acknowledgeAlarm({ ...req, acknowledged: true }),
   ).rejects.toMatchObject({ code: Code.AlreadyExists })
   expect((await read()).version).toBe(row.version + 1n)
+})
+
+it("pages only a matching open target and replays the original receipt after recovery", async () => {
+  const { operations, read } = setup()
+  const alarm = await read()
+  const page = (await operations.listIncidentPages({ tenantId })).pages.find(
+    (p) => p.alarmId === alarm.id,
+  )!
+  const { workItem: other } = await operations.createWorkItem({
+    tenantId,
+    title: "Other payment issue",
+    kind: WorkItemKind.TROUBLE_TICKET,
+    priority: 2,
+    visibility: VisibilityTier.TENANT_INTERNAL,
+  })
+  const req = {
+    ...target,
+    workItemId: alarm.workItemId.toUpperCase(),
+    escalationPolicyId: page.escalationPolicyId,
+    summary: "Check the payment queue",
+    expectedPolicyVersion: 1n,
+    expectedTeamVersion: 1n,
+    idempotencyKey: "same-page",
+  }
+  for (const workItemId of [other!.id, ""]) {
+    await expect(
+      operations.triggerIncidentPage({ ...req, workItemId }),
+    ).rejects.toMatchObject({ code: Code.NotFound })
+  }
+  const result = await operations.triggerIncidentPage(req)
+  expect(result.page?.id).toBe(page.id)
+  await operations.clearAlarm({
+    ...target,
+    expectedVersion: alarm.version,
+    idempotencyKey: "recover",
+    clearReason: "Healthy",
+  })
+  await expect(
+    operations.triggerIncidentPage({ ...req, idempotencyKey: "after" }),
+  ).rejects.toMatchObject({ code: Code.FailedPrecondition })
+  expect(await operations.triggerIncidentPage(req)).toEqual(result)
+  const pages = (await operations.listIncidentPages({ tenantId })).pages.filter(
+    (p) => p.alarmId === alarm.id,
+  )
+  expect(pages).toHaveLength(1)
+  expect(pages[0]).toMatchObject({
+    status: "RESOLVED",
+    acknowledgedByPseudonymId: lead.actorId,
+  })
+})
+
+it("keeps the page and acknowledgement private if the actor moves to a client role", async () => {
+  let persona = lead
+  const { operations } = createDemoFallbackClients({
+    getCurrentPersona: () => persona,
+  })
+  const { workItem } = await operations.createWorkItem({
+    tenantId,
+    idempotencyKey: "ticket",
+    title: "Infrastructure",
+    kind: WorkItemKind.TROUBLE_TICKET,
+    priority: 2,
+    visibility: VisibilityTier.MSP_INTERNAL,
+  })
+  const policy = (await operations.listEscalationPolicies({ tenantId }))
+    .policies[0]!
+  const trigger = {
+    tenantId,
+    idempotencyKey: "page",
+    workItemId: workItem!.id,
+    summary: "Provider only",
+    escalationPolicyId: policy.id,
+    expectedTeamVersion: 1n,
+    expectedPolicyVersion: policy.version,
+  }
+  const { page } = await operations.triggerIncidentPage(trigger)
+  const ack = { tenantId, idempotencyKey: "ack", pageId: page!.id }
+  const { page: confirmed } = await operations.acknowledgeIncidentPage(ack)
+  expect(confirmed?.status).toBe("ACKNOWLEDGED")
+  persona = { ...lead, role: "client_it_staff", boundTenantId: tenantId }
+  await expect(operations.triggerIncidentPage(trigger)).rejects.toMatchObject({
+    code: Code.NotFound,
+  })
+  await expect(operations.acknowledgeIncidentPage(ack)).rejects.toMatchObject({
+    code: Code.NotFound,
+  })
+  expect(
+    (await operations.listIncidentPages({ tenantId })).pages.map((p) => p.id),
+  ).not.toContain(page!.id)
 })

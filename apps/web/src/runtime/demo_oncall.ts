@@ -5,6 +5,9 @@ import {
   newUuidV7,
   isUuid,
   VisibilityTier,
+  AlarmLifecycleState,
+  type Alarm,
+  type WorkItem,
   type Team,
   type OnCallSchedule,
   type EscalationPolicy,
@@ -13,8 +16,9 @@ import {
   type OperationsService,
 } from "@openmsp/rpc-contracts"
 import type { DemoCommand } from "./demo_commands"
-import type { ActivePersona } from "./openmsp_data"
-import { isWorkspaceEligibleRole, isMspRole } from "./persona"
+import { isTerminalWorkItemState, type ActivePersona } from "./openmsp_data"
+import { isWorkspaceEligibleRole } from "./persona"
+import { canViewTier } from "./visibility"
 import { previewRotation } from "./rotation"
 import { loadZonedClock } from "./zoned_time"
 
@@ -33,12 +37,14 @@ function used(): never {
 
 type Visible = {
   tenants: Set<string>
-  workItems: readonly {
-    id: string
-    tenantId: string
-    visibility: VisibilityTier
-  }[]
-  alarms: readonly { id: string; tenantId: string }[]
+  workItems: readonly Pick<
+    WorkItem,
+    "id" | "tenantId" | "visibility" | "lifecycleState"
+  >[]
+  alarms: readonly Pick<
+    Alarm,
+    "id" | "tenantId" | "workItemId" | "alarmState"
+  >[]
 }
 
 export function demoOnCall(
@@ -192,8 +198,12 @@ export function demoOnCall(
   }
   const current = (p: IncidentPage) =>
     p.status === "TRIGGERED" || p.status === "ACKNOWLEDGED"
-  const canSee = (p: IncidentPage) =>
-    p.visibility !== VisibilityTier.MSP_INTERNAL || isMspRole(persona().role)
+  const canSee = (p: IncidentPage) => canViewTier(persona().role, p.visibility)
+  function visibleReceipt<T extends { page: IncidentPage }>(receipt: T) {
+    if (!canSee(receipt.page))
+      throw new ConnectError("Page not found", Code.NotFound)
+    return receipt
+  }
   function checkResponder(tenant: string, id: string) {
     if (!isUuid(id)) invalid("Choose a responder")
     if (erased(tenant, id))
@@ -507,131 +517,147 @@ export function demoOnCall(
     async triggerIncidentPage(req) {
       const clock = await loadZonedClock()
       const scope = access(req.tenantId)
-      const work = scope.workItems.find(
-        (w) => w.tenantId === req.tenantId && w.id === req.workItemId,
-      )
-      if (
-        (req.workItemId && !work) ||
-        (req.alarmId &&
-          !scope.alarms.some(
-            (a) => a.tenantId === req.tenantId && a.id === req.alarmId,
-          ))
-      )
-        throw new ConnectError("Page target unavailable", Code.NotFound)
-      return command(req, () => {
-        const p = localEscalationPolicies.find(
-          (p) =>
-            p.tenantId === req.tenantId &&
-            p.id === req.escalationPolicyId &&
-            !p.archivedAt,
-        )
-        if (req.expectedTeamVersion <= 0n)
-          invalid("Review the paging destination.")
-        if (
-          !p ||
-          p.version !== req.expectedPolicyVersion ||
-          !teams.some(
-            (t) =>
-              t.id === p.teamId &&
-              t.tenantId === req.tenantId &&
-              t.version === req.expectedTeamVersion,
+      const workItemId = req.workItemId.trim().toLowerCase()
+      const alarmId = req.alarmId.trim().toLowerCase()
+      if ((workItemId && !isUuid(workItemId)) || (alarmId && !isUuid(alarmId)))
+        invalid("Work item and alarm IDs must be UUIDs")
+      return visibleReceipt(
+        command(req, () => {
+          const work = scope.workItems.find(
+            (w) => w.tenantId === req.tenantId && w.id === workItemId,
           )
-        )
-          stale()
-        const existing =
-          req.workItemId &&
-          localIncidentPages.find(
-            (row) =>
-              row.workItemId === req.workItemId &&
-              row.escalationPolicyId === p.id &&
-              current(row) &&
-              canSee(row),
+          const alarm = scope.alarms.find(
+            (a) =>
+              a.tenantId === req.tenantId &&
+              a.id === alarmId &&
+              a.workItemId === workItemId,
           )
-        if (existing) return { page: existing }
-        const first = p.steps[0]!
-        const at = Date.now()
-        let responder = ""
-        if (first.targetKind === "subject") responder = first.targetId
-        else {
-          const sc = localOnCallSchedules.find(
-            (s) =>
-              s.tenantId === req.tenantId &&
-              (first.targetKind === "schedule"
-                ? s.id === first.targetId
-                : s.teamId === first.targetId),
+          if ((workItemId && !work) || (alarmId && !alarm))
+            throw new ConnectError("Page target unavailable", Code.NotFound)
+          if (
+            (work && isTerminalWorkItemState(work.lifecycleState)) ||
+            alarm?.alarmState === AlarmLifecycleState.CLEARED
           )
-          if (sc) {
-            const row = previewRotation(
-              clock,
-              sc,
-              at,
-              localOnCallOverrides,
-              (id) => erased(req.tenantId, id),
+            throw new ConnectError(
+              "A page requires an open ticket and an active alarm when specified",
+              Code.FailedPrecondition,
             )
-            responder =
-              (first.targetKind === "team_lead" &&
-                row.secondaryResponderPseudonymId) ||
-              row.primaryResponderPseudonymId
+          const p = localEscalationPolicies.find(
+            (p) =>
+              p.tenantId === req.tenantId &&
+              p.id === req.escalationPolicyId &&
+              !p.archivedAt,
+          )
+          if (req.expectedTeamVersion <= 0n)
+            invalid("Review the paging destination.")
+          if (
+            !p ||
+            p.version !== req.expectedPolicyVersion ||
+            !teams.some(
+              (t) =>
+                t.id === p.teamId &&
+                t.tenantId === req.tenantId &&
+                t.version === req.expectedTeamVersion,
+            )
+          )
+            stale()
+          const active = localIncidentPages.filter(
+            (row) =>
+              row.tenantId === req.tenantId &&
+              row.escalationPolicyId === p.id &&
+              current(row),
+          )
+          const existing =
+            (work && active.find((row) => row.workItemId === work.id)) ??
+            (alarm && active.find((row) => row.alarmId === alarm.id))
+          if (existing) return { page: existing }
+          const first = p.steps[0]!
+          const at = Date.now()
+          let responder = ""
+          if (first.targetKind === "subject") responder = first.targetId
+          else {
+            const sc = localOnCallSchedules.find(
+              (s) =>
+                s.tenantId === req.tenantId &&
+                (first.targetKind === "schedule"
+                  ? s.id === first.targetId
+                  : s.teamId === first.targetId),
+            )
+            if (sc) {
+              const row = previewRotation(
+                clock,
+                sc,
+                at,
+                localOnCallOverrides,
+                (id) => erased(req.tenantId, id),
+              )
+              responder =
+                (first.targetKind === "team_lead" &&
+                  row.secondaryResponderPseudonymId) ||
+                row.primaryResponderPseudonymId
+            }
           }
-        }
-        const page: IncidentPage = {
-          $typeName: "openmsp.v1.IncidentPage",
-          id: newUuidV7(),
-          tenantId: req.tenantId,
-          teamId: p.teamId,
-          escalationPolicyId: p.id,
-          workItemId: req.workItemId,
-          alarmId: req.alarmId,
-          status: "TRIGGERED",
-          currentCycle: 0,
-          currentStep: first.stepNumber,
-          pinnedPolicyVersion: p.version,
-          currentResponderPseudonymId: erased(req.tenantId, responder)
-            ? ""
-            : responder,
-          temporalWorkflowId: "",
-          summary: req.summary.trim() || "Operational page",
-          triggerReason: req.triggerReason || "manual_trigger",
-          acknowledgedByPseudonymId: "",
-          visibility: work?.visibility ?? VisibilityTier.TENANT_INTERNAL,
-          deliveryStatus: "SKIPPED",
-          triggeredAt: timestampFromMs(at),
-          updatedAt: timestampFromMs(at),
-        }
-        pins.set(page.id, p.steps)
-        localIncidentPages.unshift(page)
-        return { page }
-      })
+          const page: IncidentPage = {
+            $typeName: "openmsp.v1.IncidentPage",
+            id: newUuidV7(),
+            tenantId: req.tenantId,
+            teamId: p.teamId,
+            escalationPolicyId: p.id,
+            workItemId,
+            alarmId,
+            status: "TRIGGERED",
+            currentCycle: 0,
+            currentStep: first.stepNumber,
+            pinnedPolicyVersion: p.version,
+            currentResponderPseudonymId: erased(req.tenantId, responder)
+              ? ""
+              : responder,
+            temporalWorkflowId: "",
+            summary: req.summary.trim() || "Operational page",
+            triggerReason: req.triggerReason || "manual_trigger",
+            acknowledgedByPseudonymId: "",
+            visibility: work?.visibility ?? VisibilityTier.TENANT_INTERNAL,
+            deliveryStatus: "SKIPPED",
+            triggeredAt: timestampFromMs(at),
+            updatedAt: timestampFromMs(at),
+          }
+          pins.set(page.id, p.steps)
+          localIncidentPages.unshift(page)
+          return { page }
+        }),
+      )
     },
     acknowledgeIncidentPage(req) {
       access(req.tenantId)
-      return command(req, () => {
-        const index = localIncidentPages.findIndex(
-          (row) =>
-            row.tenantId === req.tenantId &&
-            row.id === req.pageId &&
-            canSee(row),
-        )
-        const p = localIncidentPages[index]
-        if (!p) throw new ConnectError("Page not found", Code.NotFound)
-        if (
-          p.status === "RESOLVED" ||
-          (!req.resolve && p.status !== "TRIGGERED")
-        )
-          return { page: p }
-        const now = timestampFromMs(Date.now())
-        const page = {
-          ...p,
-          status: req.resolve ? "RESOLVED" : "ACKNOWLEDGED",
-          acknowledgedByPseudonymId:
-            p.acknowledgedByPseudonymId || persona().actorId,
-          acknowledgedAt: p.acknowledgedAt ?? now,
-          updatedAt: now,
-          ...(req.resolve ? { resolvedAt: now } : {}),
-        }
-        localIncidentPages[index] = page
-        return { page }
-      })
+      const pageId = req.pageId.trim().toLowerCase()
+      if (!isUuid(pageId)) invalid("A page UUID is required")
+      return visibleReceipt(
+        command(req, () => {
+          const index = localIncidentPages.findIndex(
+            (row) =>
+              row.tenantId === req.tenantId && row.id === pageId && canSee(row),
+          )
+          const p = localIncidentPages[index]
+          if (!p) throw new ConnectError("Page not found", Code.NotFound)
+          if (
+            p.status === "RESOLVED" ||
+            (!req.resolve && p.status !== "TRIGGERED")
+          )
+            return { page: p }
+          const now = timestampFromMs(Date.now())
+          const page = {
+            ...p,
+            status: req.resolve ? "RESOLVED" : "ACKNOWLEDGED",
+            acknowledgedByPseudonymId:
+              p.acknowledgedByPseudonymId || persona().actorId,
+            acknowledgedAt: p.acknowledgedAt ?? now,
+            updatedAt: now,
+            ...(req.resolve ? { resolvedAt: now } : {}),
+          }
+          localIncidentPages[index] = page
+          return { page }
+        }),
+      )
     },
   } satisfies Partial<ServiceImpl<typeof OperationsService>>
   function resolve(
@@ -641,7 +667,11 @@ export function demoOnCall(
   ) {
     const now = timestampFromMs(Date.now())
     for (const [index, page] of localIncidentPages.entries()) {
-      if (!current(page) || page.tenantId !== target.tenantId) continue
+      if (
+        (!current(page) && page.status !== "EXHAUSTED") ||
+        page.tenantId !== target.tenantId
+      )
+        continue
       if (
         "workItemId" in target
           ? page.workItemId !== target.workItemId
@@ -651,6 +681,9 @@ export function demoOnCall(
       localIncidentPages[index] = {
         ...page,
         status: "RESOLVED",
+        acknowledgedByPseudonymId:
+          page.acknowledgedByPseudonymId || persona().actorId,
+        acknowledgedAt: page.acknowledgedAt ?? now,
         resolvedAt: now,
         updatedAt: now,
       }

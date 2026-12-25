@@ -266,3 +266,30 @@ func TestAlarmSourceMigrationKeepsRetiredAttribution(t *testing.T) {
 		t.Fatalf("manual clear: %v %v", tag, err)
 	}
 }
+
+func TestAlarmPageMigrationRequiresOneActivePagePerPolicy(t *testing.T) {
+	ctx := t.Context()
+	conn := migrationTestConn(t)
+	defer conn.Close(ctx)
+	upgrade := tempTableUpgrade(t, schemas.PostgresAlarmPages)
+	if _, err := conn.Exec(ctx, `CREATE TEMP TABLE incident_pages(tenant_id int,alarm_id int,work_item_id int,escalation_policy_id int,status text);
+      INSERT INTO pg_temp.incident_pages VALUES
+        (1,2,NULL,1,'ACKNOWLEDGED'),(1,2,8,1,'TRIGGERED'),
+        (2,2,NULL,1,'TRIGGERED'),(1,2,NULL,2,'TRIGGERED'),
+        (1,NULL,NULL,1,'TRIGGERED'),(1,NULL,NULL,1,'TRIGGERED');`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err == nil || !strings.Contains(err.Error(), "uidx_incident_pages_alarm") {
+		t.Fatalf("duplicate active pages: %v", err)
+	}
+	if _, err := conn.Exec(ctx, `UPDATE pg_temp.incident_pages SET status='RESOLVED' WHERE work_item_id=8`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(ctx, upgrade); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM pg_temp.incident_pages`).Scan(&count); err != nil || count != 6 {
+		t.Fatalf("pages after upgrade: %d, %v", count, err)
+	}
+}

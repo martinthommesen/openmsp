@@ -238,27 +238,6 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 		if currentTeam != teamVersion || pg.PinnedPolicyVersion != pinnedVer {
 			return ErrVersionConflict
 		}
-		if id.IsUUID(strings.TrimSpace(pg.WorkItemId)) {
-			existing, qErr := scanIncidentPageFromScanner(tx.QueryRow(ctx, `
-				SELECT `+incidentPageSelectCols+`
-				  FROM public.incident_pages
-				 WHERE tenant_id = $1::UUID
-				   AND work_item_id = $2::UUID
-				   AND escalation_policy_id = $3::UUID
-				   AND status IN ('TRIGGERED', 'ACKNOWLEDGED')
-				 ORDER BY triggered_at DESC
-				 LIMIT 1
-			`, pg.TenantId, strings.TrimSpace(pg.WorkItemId), pg.EscalationPolicyId))
-			if qErr == nil && existing != nil {
-				stored = existing
-				deduplicated = true
-				return nil
-			}
-			if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
-				return qErr
-			}
-		}
-
 		var trigAt, updAt time.Time
 		insSQL := `
 			INSERT INTO public.incident_pages (
@@ -275,12 +254,10 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 				$14, $15, NULL, $16::visibility_tier, $17
 			)
 		`
-		if id.IsUUID(strings.TrimSpace(pg.WorkItemId)) {
-			insSQL += `
-			ON CONFLICT (tenant_id, work_item_id, escalation_policy_id)
-			WHERE work_item_id IS NOT NULL AND status IN ('TRIGGERED', 'ACKNOWLEDGED')
-			DO NOTHING
-			`
+		// The ticket and alarm can each have an active page. Reuse only
+		// an exact match below, even if some other constraint conflicts.
+		if pg.WorkItemId != "" || pg.AlarmId != "" {
+			insSQL += ` ON CONFLICT DO NOTHING`
 		}
 		insSQL += ` RETURNING triggered_at, updated_at`
 
@@ -291,22 +268,23 @@ func (s *Store) TriggerIncidentPageAtomicWithNotification(
 			nullableUUID(pg.CurrentResponderPseudonymId), pg.TemporalWorkflowId,
 			pg.Summary, pg.TriggerReason, normalizeIncidentPageSQLVisibility(pg.Visibility), initialOp,
 		).Scan(&trigAt, &updAt)
-		if errors.Is(insErr, pgx.ErrNoRows) && id.IsUUID(strings.TrimSpace(pg.WorkItemId)) {
+		if errors.Is(insErr, pgx.ErrNoRows) {
 			existing, qErr := scanIncidentPageFromScanner(tx.QueryRow(ctx, `
-				SELECT `+incidentPageSelectCols+`
-				  FROM public.incident_pages
-				 WHERE tenant_id = $1::UUID
-				   AND work_item_id = $2::UUID
-				   AND escalation_policy_id = $3::UUID
-				   AND status IN ('TRIGGERED', 'ACKNOWLEDGED')
-				 ORDER BY triggered_at DESC
-				 LIMIT 1
-			`, pg.TenantId, strings.TrimSpace(pg.WorkItemId), pg.EscalationPolicyId))
+               SELECT `+incidentPageSelectCols+`
+                 FROM public.incident_pages
+                WHERE tenant_id=$1 AND escalation_policy_id=$2
+                  AND status IN ('TRIGGERED','ACKNOWLEDGED')
+                  AND (work_item_id=$3::uuid OR alarm_id=$4::uuid)
+                ORDER BY (work_item_id=$3::uuid) DESC NULLS LAST
+                LIMIT 1
+                FOR SHARE`, pg.TenantId, pg.EscalationPolicyId, nullableUUID(pg.WorkItemId), nullableUUID(pg.AlarmId)))
+			if errors.Is(qErr, pgx.ErrNoRows) {
+				return ErrVersionConflict
+			}
 			if qErr != nil {
 				return qErr
 			}
-			stored = existing
-			deduplicated = true
+			stored, deduplicated = existing, true
 			return nil
 		}
 		if insErr != nil {

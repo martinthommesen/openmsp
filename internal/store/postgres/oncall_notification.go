@@ -181,17 +181,16 @@ func (s *Store) FinishOnCallNotification(ctx context.Context, sess SessionContex
 	return recorded && err == nil, err
 }
 
-// LockPagingTargets serializes a delayed page evaluation with alarm clearance
-// and ticket resolution. The enclosing delivery owns both locks through commit.
+// LockPagingTargets holds the ticket and alarm through the manual command
+// or automatic delivery. Acquire locks in the same order as resolution.
 func (s *Store) LockPagingTargets(ctx context.Context, sess SessionContext, tenant, ticketID, alarmID string) (*v1.WorkItem, *v1.Alarm, error) {
 	var ticket *v1.WorkItem
 	var alarm *v1.Alarm
 	c, ok := ctx.Value(commandKey{}).(*commandTx)
-	if !ok || c.store != s || !c.delivering {
-		return nil, nil, errors.New("paging target lock requires a delivery transaction")
+	if !ok || c.store != s {
+		return nil, nil, errors.New("paging target lock requires a command or delivery transaction")
 	}
 	err := s.WithTx(ctx, sess, func(tx pgx.Tx) error {
-		// Match the resolution lock order when paging a linked alarm.
 		if ticketID != "" {
 			row := tx.QueryRow(ctx, `SELECT `+workItemSelectCols+` FROM public.work_items WHERE tenant_id=$1 AND id=$2 FOR SHARE`, tenant, ticketID)
 			var err error

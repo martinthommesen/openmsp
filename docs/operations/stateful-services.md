@@ -708,6 +708,26 @@ Deploy the API, generated clients, web app and smoke scripts together. Refresh o
 - Manual pages require `expected_policy_version` and the owning team’s `expected_team_version` from `ListTeams`. If either changed, review the current policy and the destination before resubmitting. A page keeps its routing steps even after a policy edit. Review the destination before sending the summary. If the team has no paging webhook, the system records the page without sending an external notification.
 - Resolve triggered and acknowledged incidents before retiring their policy. Policies with page history are archived. Remove references in active policies and finish pages with pinned references before deleting a rotation or team. Remove all overrides before deleting a rotation.
 
+### Manual page targets
+
+`TriggerIncidentPage` accepts an open `work_item_id`, an active `alarm_id`, or neither for an independent page. For a linked alarm, supply both IDs from the same tenant. A mismatched or omitted ticket on a linked alarm returns `NOT_FOUND`. A cleared alarm or a terminal ticket returns `FAILED_PRECONDITION`. Maintenance suppression stops automatic paging. An operator can still page a suppressed alarm manually.
+
+For each policy, a triggered or acknowledged page for the same ticket or alarm takes precedence over creating a new one. An existing ticket page wins if both match. A page created before an alarm gains a ticket keeps its original target, message and policy revision. Check the returned page before assuming the new summary was sent. If delivery is uncertain, retry the identical request with the same idempotency key. Refresh the page list for its current status.
+
+### Alarm page cutover
+
+Before migration 050, back up PostgreSQL and pause new page requests and automatic paging. As a database operator with visibility into all affected tenants, check for duplicate active pages.
+
+```sql
+SELECT tenant_id, alarm_id, escalation_policy_id, count(*) AS active_pages
+FROM public.incident_pages
+WHERE alarm_id IS NOT NULL AND status IN ('TRIGGERED', 'ACKNOWLEDGED')
+GROUP BY tenant_id, alarm_id, escalation_policy_id
+HAVING count(*) > 1;
+```
+
+For each result, compare the pages and coordinate with responders before resolving redundant ones in On-call or with `AcknowledgeIncidentPage` (`resolve=true`). Keep one active page. Wait for outstanding notifications and workflow signals, stop the remaining writers, rerun the query and apply the migration when it returns no rows. The unique index rejects duplicates and preserves resolved history. Deploy the API and resume paging.
+
 ### Automatic paging
 
 For a ticket assigned to a team, only that team's active policies can match. An unassigned ticket or an alarm without a ticket can match across the tenant. The first eligible policy by case-sensitive name in Unicode code point order wins. No match means no automatic page.

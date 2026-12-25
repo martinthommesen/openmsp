@@ -149,6 +149,9 @@ var PostgresTicketRelationships string
 //go:embed postgres/049_alarm_sources.sql
 var PostgresAlarmSources string
 
+//go:embed postgres/050_alarm_pages.sql
+var PostgresAlarmPages string
+
 //go:embed neo4j/001_sid_ontology_and_constraints.cypher
 var Neo4jSidConstraints string
 
@@ -218,5 +221,6 @@ func OrderedPostgresMigrations() []SQLMigration {
 		{Version: "047_team_revisions.sql", SQL: PostgresTeamRevisions},
 		{Version: "048_ticket_relationships.sql", SQL: PostgresTicketRelationships},
 		{Version: "049_alarm_sources.sql", SQL: PostgresAlarmSources},
+		{Version: "050_alarm_pages.sql", SQL: PostgresAlarmPages},
 	}
 }
