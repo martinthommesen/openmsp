@@ -99,7 +99,7 @@ func TestMonthlyUsageUsesDatedFacts(t *testing.T) {
  VALUES ($1,'previous','test',$2,$2,$3),($1,'empty','test',$4,$4,$4),($1,'current','test',$3,$3,$5)`, tenant, march.Add(-time.Hour), march, march.Add(time.Hour), april)
 	read := func(start time.Time) *v1.TenantUsageStatement {
 		t.Helper()
-		stmt, err := s.PGStore.AggregateTenantUsageMetrics(ctx, s.pagingSession(tenant), tenant, provider, start.Format("2006-01"), start, start.AddDate(0, 1, 0))
+		stmt, err := s.PGStore.AggregateTenantUsageMetrics(ctx, s.tenantProjector(tenant), tenant, provider, start.Format("2006-01"), start, start.AddDate(0, 1, 0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +186,7 @@ func TestRoleAssignmentsDoNotCreateBillableSeats(t *testing.T) {
 					defer st.mu.RUnlock()
 					return st.aggregateMemoryUsageMetricsLocked(c.tenant, provider, start.Format("2006-01"), start, boundary).ActiveSubjectSeats
 				}
-				totals, err := st.PGStore.AggregateTenantUsageMetrics(ctx, st.pagingSession(c.tenant), c.tenant, provider, start.Format("2006-01"), start, boundary)
+				totals, err := st.PGStore.AggregateTenantUsageMetrics(ctx, st.tenantProjector(c.tenant), c.tenant, provider, start.Format("2006-01"), start, boundary)
 				if err != nil {
 					t.Fatal(err)
 				}

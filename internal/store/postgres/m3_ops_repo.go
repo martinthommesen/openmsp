@@ -8,29 +8,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-func (s *Store) ListActiveTenantIDsForBackgroundOps(ctx context.Context, providerID string) ([]string, error) {
-	var ids []string
-	err := s.WithTx(ctx, SessionContext{ScopeMode: "system_projector", ProviderID: providerID}, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			SELECT id::TEXT
-			  FROM public.tenants
-			 WHERE status = 'active'
-			 ORDER BY id ASC
-		`)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var tid string
-			if err := rows.Scan(&tid); err != nil {
-				return err
-			}
-			ids = append(ids, tid)
-		}
-		return rows.Err()
-	})
-	return ids, err
+func (s *Store) ListTenantsWithDueWebhooks(ctx context.Context, provider string, at time.Time) ([]string, error) {
+	return s.tenantsWithWork(ctx, provider, `
+    SELECT d.tenant_id::text
+      FROM public.tmf_webhook_deliveries d
+      JOIN public.tmf_hub_subscriptions h ON h.tenant_id=d.tenant_id AND h.id=d.subscription_id
+     WHERE d.tenant_id=ANY($1::uuid[]) AND h.active
+       AND d.status='pending' AND d.next_attempt_at <= $2
+     GROUP BY d.tenant_id`, at)
 }
 
 // =============================================================================

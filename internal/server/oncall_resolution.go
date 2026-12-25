@@ -41,7 +41,7 @@ func resolutionReason(entry *v1.TimelineEntry) string {
 
 func (s *ControlPlaneServer) autoResolveOnCallForTarget(ctx context.Context, caller CallerPrincipal, tenantID, workItemID, alarmID, reason string) error {
 	if s.State.PGStore != nil {
-		sess := s.State.pagingSession(tenantID)
+		sess := s.State.tenantProjector(tenantID)
 		sess.ActorRole, sess.ActorPseudonymID = caller.Role, caller.SubjectID
 		pages, err := s.State.PGStore.AutoResolveIncidentPagesForTarget(ctx, sess, tenantID, workItemID, alarmID, caller.SubjectID, resolutionSignal(tenantID, caller.SubjectID, reason))
 		if err != nil {

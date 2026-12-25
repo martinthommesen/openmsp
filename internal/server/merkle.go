@@ -129,11 +129,6 @@ func sealBatchSize(maxBatch int) int {
 	return min(maxBatch, 2048)
 }
 
-func (s *State) sealSession(tenantID string) postgres.SessionContext {
-	provID, _ := s.ProviderIDs()
-	return postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provID, AuthorizedTenantIDs: []string{tenantID}, WriteTenantID: tenantID}
-}
-
 func (s *State) sealTenantRange(ctx context.Context, tenantID string, maxBatch int, reservedID int64) (*v1.MerkleAnchorView, bool, error) {
 	if s == nil || s.ObjectStore == nil {
 		return nil, false, ErrWORMStorageUnavailable
@@ -242,7 +237,7 @@ func (s *State) sealTenantRange(ctx context.Context, tenantID string, maxBatch i
 	}
 
 	if db := s.PGStore; db != nil {
-		sess := s.sealSession(tenantID)
+		sess := s.tenantProjector(tenantID)
 		if reservedID == 0 {
 			return db.SealMerkleAnchorWithUpload(ctx, sess, tenantID, maxBatch, buildAndUploadWORMBundle)
 		}
@@ -576,7 +571,7 @@ func (s *State) sealRequestedRange(ctx context.Context, caller CallerPrincipal, 
 	limit := sealBatchSize(int(req.MaxBatchEntries))
 	receipt, err := runIdempotent(ctx, s, caller, tenantID, "SealMerkleAnchor", req.IdempotencyKey, req, func(ctx context.Context) (*v1.SealMerkleAnchorResponse, error) {
 		if s.PGStore != nil {
-			intent, empty, err := s.PGStore.ReservePendingMerkleSeal(ctx, s.sealSession(tenantID), tenantID, limit)
+			intent, empty, err := s.PGStore.ReservePendingMerkleSeal(ctx, s.tenantProjector(tenantID), tenantID, limit)
 			if err != nil {
 				return nil, err
 			}

@@ -47,7 +47,7 @@ func TestPostgresReplayDeadLettersCommitsBeforeSending(t *testing.T) {
 	for seq := 1; seq <= total; seq++ {
 		publishWorkEvent(t, s.PGStore, sess, v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, uint64(seq))
 	}
-	if err := s.PGStore.WithTx(ctx, s.pagingSession(tenant), func(tx pgx.Tx) error {
+	if err := s.PGStore.WithTx(ctx, s.tenantProjector(tenant), func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `UPDATE public.tmf_webhook_deliveries SET status='dead_letter', attempt_count=3 WHERE tenant_id=$1::UUID`, tenant)
 		return err
 	}); err != nil {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
@@ -26,6 +28,13 @@ func TestWebhookExcludesRegistrationWatermark(t *testing.T) {
 	late := subscribe("TMF638", "", 500)
 	filtered := subscribe("TMF638", "eventType=io.openmsp.v1.topology.assertion&contains=CHECKOUT", 500)
 	resources := subscribe("TMF639", "", 0)
+	checkDue := func(at time.Time, want bool) {
+		t.Helper()
+		due, err := st.ListTenantsWithDueWebhooks(ctx, sess.ProviderID, at)
+		if err != nil || slices.Contains(due, tenant) != want {
+			t.Fatalf("due webhooks for tenant %s at %s: got %v want due=%t err=%v", tenant, at, due, want, err)
+		}
+	}
 	var receipts []WALReceipt
 	var ids []string
 	for i := range 514 {
@@ -70,6 +79,7 @@ func TestWebhookExcludesRegistrationWatermark(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(all, 0, 0)
+	checkDue(time.Now().Add(time.Hour), false)
 	if pending, err := st.PendingWALIDs(ctx, ids); err != nil || len(pending) != 514 {
 		t.Fatalf("lost pending events after rollback: %d, %v", len(pending), err)
 	}
@@ -96,4 +106,12 @@ func TestWebhookExcludesRegistrationWatermark(t *testing.T) {
 	}); err != nil || size != 800000 {
 		t.Errorf("expected original large payload, got %d bytes: %v", size, err)
 	}
+	checkDue(time.Unix(0, 0), false)
+	checkDue(time.Now().Add(time.Hour), true)
+	for _, sub := range []string{all, late, filtered, resources} {
+		if _, err := st.DeleteHubSubscription(ctx, sess, tenant, sub); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkDue(time.Now().Add(time.Hour), false)
 }

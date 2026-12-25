@@ -78,6 +78,14 @@ type SLAScanCursor struct {
 	RunningAfter, PausedAfter string
 }
 
+func (s *Store) ListTenantsWithOpenSLAs(ctx context.Context, provider string) ([]string, error) {
+	return s.tenantsWithWork(ctx, provider, `
+    SELECT tenant_id::text
+      FROM public.work_item_sla_timers
+     WHERE tenant_id=ANY($1::uuid[]) AND completed_at IS NULL
+     GROUP BY tenant_id`)
+}
+
 const timerBatchSize = 64
 
 func claimTimerTickets(ctx context.Context, tx pgx.Tx, tenant string, running bool, after string) ([]*v1.WorkItem, error) {

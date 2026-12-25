@@ -92,6 +92,17 @@ const currentNotification = `
     AND p.current_cycle=n.cycle_index AND p.current_step=n.step_number
     AND p.last_operation_id=n.operation_id AND n.status='PENDING'`
 
+const availableNotification = `(n.claimed_until IS NULL OR n.claimed_until <= clock_timestamp())`
+
+func (s *Store) ListTenantsWithDuePages(ctx context.Context, provider string, at time.Time) ([]string, error) {
+	return s.tenantsWithWork(ctx, provider, `
+    SELECT n.tenant_id::text
+      FROM public.oncall_notification_outbox n
+      JOIN public.incident_pages p ON `+currentNotification+`
+     WHERE n.tenant_id=ANY($1::uuid[]) AND n.next_attempt_at <= $2 AND `+availableNotification+`
+     GROUP BY n.tenant_id`, at)
+}
+
 // ClaimOnCallNotification reserves one operation immediately before delivery.
 // A targeted retry may bypass backoff, never an active claim. Use the database
 // clock for leases so a worker's clock cannot expire another worker's claim.
@@ -104,7 +115,7 @@ func (s *Store) ClaimOnCallNotification(ctx context.Context, sess SessionContext
                 JOIN public.incident_pages p ON `+currentNotification+`
                 WHERE n.tenant_id=$1
                   AND (($2::text='' AND n.next_attempt_at <= $3) OR n.operation_id=$2)
-                  AND (n.claimed_until IS NULL OR n.claimed_until <= clock_timestamp())
+                  AND `+availableNotification+`
                 ORDER BY n.next_attempt_at,n.created_at,n.id
                 LIMIT 1 FOR UPDATE OF n SKIP LOCKED
             )

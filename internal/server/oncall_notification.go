@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -173,11 +175,6 @@ func extractTeamIDFromOnCallPayload(payload []byte) string {
 	return ""
 }
 
-func (s *State) pagingSession(tenantID string) postgres.SessionContext {
-	provider, _ := s.ProviderIDs()
-	return postgres.SessionContext{ScopeMode: "system_projector", ProviderID: provider, AuthorizedTenantIDs: []string{tenantID}, WriteTenantID: tenantID}
-}
-
 func (s *ControlPlaneServer) notificationForPage(ctx context.Context, sess postgres.SessionContext, page *v1.IncidentPage, event, op string, now time.Time) (*postgres.OnCallNotificationRecord, int64, error) {
 	team, err := s.pagingTeam(ctx, sess, page.TenantId, page.TeamId)
 	if err != nil {
@@ -250,19 +247,45 @@ func (s *State) currentNotificationLocked(n *postgres.OnCallNotificationRecord) 
 		n.OperationID == s.incidentPageLastOpID[n.PageID]
 }
 
+func (s *State) duePageLocked(n *postgres.OnCallNotificationRecord, operation string, cutoff, now time.Time) bool {
+	if n.ClaimedUntil.After(now) || n.Status != "PENDING" {
+		return false
+	}
+	if operation != "" && operation != n.OperationID || operation == "" && n.NextAttemptAt.After(cutoff) {
+		return false
+	}
+	return s.currentNotificationLocked(n)
+}
+
+func (s *State) duePageTenants(ctx context.Context, cutoff time.Time) ([]string, error) {
+	if s.PGStore != nil {
+		provider, _ := s.ProviderIDs()
+		return s.PGStore.ListTenantsWithDuePages(ctx, provider, cutoff)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	due := map[string]bool{}
+	now := time.Now().UTC()
+	for _, entries := range s.oncallOutbox {
+		for _, n := range entries {
+			if s.duePageLocked(n, "", cutoff, now) {
+				due[n.TenantID] = true
+			}
+		}
+	}
+	return slices.Collect(maps.Keys(due)), nil
+}
+
 func (s *State) claimNotification(ctx context.Context, tenant, operationID string, due time.Time) (*postgres.OnCallNotificationRecord, error) {
 	if s.PGStore != nil {
-		return s.PGStore.ClaimOnCallNotification(ctx, s.pagingSession(tenant), tenant, operationID, due)
+		return s.PGStore.ClaimOnCallNotification(ctx, s.tenantProjector(tenant), tenant, operationID, due)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	for _, entries := range s.oncallOutbox {
 		for _, n := range entries {
-			if n.TenantID != tenant || n.ClaimedUntil.After(now) || !s.currentNotificationLocked(n) {
-				continue
-			}
-			if operationID != "" && operationID != n.OperationID || operationID == "" && n.NextAttemptAt.After(due) {
+			if n.TenantID != tenant || !s.duePageLocked(n, operationID, due, now) {
 				continue
 			}
 			n.ClaimID, n.ClaimedUntil = id.NewV7(), now.Add(postgres.OnCallLease)
@@ -284,7 +307,7 @@ func (s *State) activeClaimLocked(claim postgres.OnCallNotificationRecord) *post
 
 func (s *State) onCallDeliveryState(ctx context.Context, claim postgres.OnCallNotificationRecord) (current, redact bool, err error) {
 	if s.PGStore != nil {
-		return s.PGStore.OnCallDeliveryState(ctx, s.pagingSession(claim.TenantID), claim)
+		return s.PGStore.OnCallDeliveryState(ctx, s.tenantProjector(claim.TenantID), claim)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -321,7 +344,7 @@ func (s *State) finishNotification(ctx context.Context, claim postgres.OnCallNot
 	if s.PGStore != nil {
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		return s.PGStore.FinishOnCallNotification(writeCtx, s.pagingSession(claim.TenantID), claim, code, reason, at)
+		return s.PGStore.FinishOnCallNotification(writeCtx, s.tenantProjector(claim.TenantID), claim, code, reason, at)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -336,11 +359,12 @@ func (s *State) finishNotification(ctx context.Context, claim postgres.OnCallNot
 }
 
 func (s *ControlPlaneServer) deliverClaim(ctx context.Context, claim postgres.OnCallNotificationRecord, at time.Time) (bool, error) {
+	started := time.Now()
 	teamID := extractTeamIDFromOnCallPayload(claim.PayloadJSON)
 	if teamID == "" {
 		return false, errors.New("paging event is missing the destination team")
 	}
-	team, err := s.pagingTeam(ctx, s.State.pagingSession(claim.TenantID), claim.TenantID, teamID)
+	team, err := s.pagingTeam(ctx, s.State.tenantProjector(claim.TenantID), claim.TenantID, teamID)
 	if err != nil {
 		return false, err
 	}
@@ -354,7 +378,7 @@ func (s *ControlPlaneServer) deliverClaim(ctx context.Context, claim postgres.On
 			return false, err
 		}
 	}
-	recorded, err := s.State.finishNotification(ctx, claim, code, reason, at)
+	recorded, err := s.State.finishNotification(ctx, claim, code, reason, at.Add(time.Since(started)))
 	return recorded && code >= 200 && code < 300 && reason == "", err
 }
 
@@ -365,14 +389,14 @@ func (s *ControlPlaneServer) deliverPageOperation(ctx context.Context, page *v1.
 		return nil, err
 	}
 	if n != nil {
-		if _, err := s.deliverClaim(ctx, *n, at); err != nil {
+		if _, err := s.deliverClaim(ctx, *n, time.Now().UTC()); err != nil {
 			return nil, err
 		}
 	}
 	// The claim may belong to another request, or a resolution may have
 	// cancelled it during dispatch. Only report the persisted outcome.
 	if s.State.PGStore != nil {
-		return s.State.PGStore.GetIncidentPage(ctx, s.State.pagingSession(page.TenantId), page.TenantId, page.Id)
+		return s.State.PGStore.GetIncidentPage(ctx, s.State.tenantProjector(page.TenantId), page.TenantId, page.Id)
 	}
 	s.State.mu.RLock()
 	defer s.State.mu.RUnlock()
@@ -402,44 +426,37 @@ func (s *ControlPlaneServer) queuePageStatus(ctx context.Context, sess postgres.
 	return err
 }
 
-func (s *State) ProcessPendingOnCallNotificationsAt(ctx context.Context, at time.Time) (attempted, delivered int, err error) {
-	var tenants []string
-	if s.PGStore != nil {
-		provider, _ := s.ProviderIDs()
-		tenants, err = s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provider)
-		if err != nil {
-			return 0, 0, err
-		}
-	} else {
-		s.mu.RLock()
-		for tenant := range s.incidentPages {
-			tenants = append(tenants, tenant)
-		}
-		s.mu.RUnlock()
+func (s *State) ProcessPendingOnCallNotificationsAt(ctx context.Context, at time.Time) (int, int, error) {
+	started := time.Now()
+	at = at.UTC()
+	tenants, err := s.duePageTenants(ctx, at)
+	if err != nil {
+		return 0, 0, err
 	}
 	cp := &ControlPlaneServer{State: s}
-	var deliveryErr error
-	for _, tenant := range tenants {
+	return runDeliveries(ctx, &s.onCallCursor, tenants, func(tenant string, _ int) (deliveryCounts, error) {
+		var result deliveryCounts
+		var deliveryErr error
 		for range 16 {
 			if ctx.Err() != nil {
-				return attempted, delivered, ctx.Err()
+				return result, errors.Join(deliveryErr, ctx.Err())
 			}
 			claim, err := s.claimNotification(ctx, tenant, "", at)
 			if err != nil {
-				return attempted, delivered, err
+				return result, errors.Join(deliveryErr, err)
 			}
 			if claim == nil {
 				break
 			}
-			attempted++
-			ok, err := cp.deliverClaim(ctx, *claim, at)
+			result.attempted++
+			ok, err := cp.deliverClaim(ctx, *claim, at.Add(time.Since(started)))
 			if err != nil {
 				deliveryErr = errors.Join(deliveryErr, err)
 			}
 			if ok {
-				delivered++
+				result.delivered++
 			}
 		}
-	}
-	return attempted, delivered, deliveryErr
+		return result, deliveryErr
+	})
 }

@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,6 +25,9 @@ func TestTickUsesTicketCalendarAndCannotBeUndoneByTicketEdit(t *testing.T) {
 		SlaTimers: []*v1.SlaTimerSnapshot{{MetricKind: "resolution", TargetDurationSecs: 3600, ClockRunning: true, LastResumedAt: timestamppb.New(friday)}}}
 	if _, _, err := st.CreateWorkItemAtomic(ctx, sess, CreateWorkItemAtomicInput{WorkItem: wi}); err != nil {
 		t.Fatal(err)
+	}
+	if tenants, err := st.ListTenantsWithOpenSLAs(ctx, sess.ProviderID); err != nil || !slices.Contains(tenants, tid) {
+		t.Fatalf("open timer not selected: %v %v", tenants, err)
 	}
 	projector := sess
 	projector.ScopeMode = "system_projector"

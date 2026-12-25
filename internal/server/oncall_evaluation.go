@@ -125,7 +125,7 @@ func (s *State) pagingTarget(ctx context.Context, sess postgres.SessionContext, 
 // audit entry, workflow start and notification. Reload the source under
 // a lock so a delayed retry cannot page a ticket that was already closed.
 func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelivery) error {
-	target, err := s.pagingTarget(ctx, s.pagingSession(tenant), tenant, d.Ticket, d.Alarm)
+	target, err := s.pagingTarget(ctx, s.tenantProjector(tenant), tenant, d.Ticket, d.Alarm)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -162,7 +162,7 @@ func (s *State) evaluatePage(ctx context.Context, tenant string, d commandDelive
 		reason = fmt.Sprintf("auto_priority_p%d", priority)
 	}
 	if s.PGStore != nil {
-		policies, err = s.PGStore.ListEscalationPolicies(ctx, s.pagingSession(tenant), tenant, "")
+		policies, err = s.PGStore.ListEscalationPolicies(ctx, s.tenantProjector(tenant), tenant, "")
 		if err != nil {
 			return err
 		}

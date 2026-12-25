@@ -424,6 +424,9 @@ type State struct {
 	hubSubLastDispatchedSeq map[string]uint64 // subID -> last_dispatched_seq (B13)
 	webhookDeliveries       map[string][]*v1.WebhookDeliveryRecord
 	memWebhookQueue         []*memQueuedWebhook
+	webhookCursor           tenantCursor
+	onCallCursor            tenantCursor
+	slaCursor               tenantCursor
 	merkleAnchors           map[string][]*v1.MerkleAnchorView
 	blastCharges            map[string][]blastChargeRecord // tenantID -> 1h sliding charges
 	provenanceLog           map[string][]graph.AppliedAssertion

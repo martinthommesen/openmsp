@@ -184,3 +184,52 @@ func TestPostgresTicketResolutionReplacesPendingNotification(t *testing.T) {
 		t.Fatalf("unexpected extra delivery: %v %v", n, err)
 	}
 }
+
+func TestPagingBackoffStartsAtResponse(t *testing.T) {
+	s, sess, actor := postgresCommandState(t)
+	cp := NewControlPlaneServer(s)
+	ctx := postgresWorkerContext(t, sess)
+	tenant := sess.WriteTenantID
+	response := make(chan time.Time, 1)
+	pol := postgresPager(t, s, sess, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case response <- time.Now().UTC():
+		default:
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	if _, err := cp.triggerIncidentPageInternal(ctx, actor, tenant, pol, 1, "", "", v1.VisibilityTier_VISIBILITY_TIER_TENANT_INTERNAL, "Outage", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if n, delivered, err := s.ProcessPendingOnCallNotificationsAt(ctx, time.Now()); err != nil || n != 1 || delivered != 0 {
+		t.Fatalf("failed attempt: %d/%d %v", delivered, n, err)
+	}
+	var first time.Time
+	select {
+	case first = <-response:
+	default:
+		t.Fatal("receiver did not get the first attempt")
+	}
+	// The receiver saw the request after the worker started this sweep.
+	at := first.Add(2*time.Second - time.Microsecond)
+	if due, err := s.duePageTenants(ctx, at); err != nil || len(due) != 0 {
+		t.Fatalf("retry due before full delay after failure: %v, %v", due, err)
+	}
+	at = first.Add(time.Hour)
+	if due, err := s.duePageTenants(ctx, at); err != nil || len(due) != 1 || due[0] != tenant {
+		t.Fatalf("missing due retry: %v %v", due, err)
+	}
+	claim, err := s.claimNotification(ctx, tenant, "", at)
+	if err != nil || claim == nil {
+		t.Fatalf("missing retry claim: %v", err)
+	}
+	if due, err := s.duePageTenants(ctx, at); err != nil || len(due) != 0 {
+		t.Fatalf("leased retry available: %v %v", due, err)
+	}
+	if ok, err := s.finishNotification(ctx, *claim, 200, "", at); err != nil || !ok {
+		t.Fatalf("save retry: %t %v", ok, err)
+	}
+	if due, err := s.duePageTenants(ctx, at); err != nil || len(due) != 0 {
+		t.Fatalf("completed retry available: %v %v", due, err)
+	}
+}

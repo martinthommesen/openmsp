@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -12,19 +13,37 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// Each batch starts immediately. Claiming a backlog in advance could leave
-// work waiting for an HTTP slot longer than its 30-second lease.
-const webhookParallelism = 4
-
 type webhookClaim struct {
 	postgres.ClaimedWebhookDelivery
 	memory *memQueuedWebhook
 }
 
-func (s *State) claimWebhooks(ctx context.Context, sess postgres.SessionContext, subscriptionID string, cutoff time.Time) ([]webhookClaim, error) {
+func (s *State) dueWebhookLocked(item *memQueuedWebhook, cutoff time.Time) bool {
+	r := item.Record
+	sub := s.hubSubscriptions[r.SubscriptionId]
+	return r.Status == "pending" && !r.NextAttemptAt.AsTime().After(cutoff) && sub.GetActive() && sub.TenantId == item.TenantID
+}
+
+func (s *State) dueWebhookTenants(ctx context.Context, cutoff time.Time) ([]string, error) {
+	if s.PGStore != nil {
+		provider, _ := s.ProviderIDs()
+		return s.PGStore.ListTenantsWithDueWebhooks(ctx, provider, cutoff)
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	due := map[string]bool{}
+	for _, item := range s.memWebhookQueue {
+		if s.dueWebhookLocked(item, cutoff) {
+			due[item.TenantID] = true
+		}
+	}
+	return slices.Collect(maps.Keys(due)), nil
+}
+
+func (s *State) claimWebhooks(ctx context.Context, sess postgres.SessionContext, subscriptionID string, cutoff time.Time, limit int) ([]webhookClaim, error) {
 	tenant := sess.WriteTenantID
 	if s.PGStore != nil {
-		rows, err := s.PGStore.ClaimPendingWebhookDeliveries(ctx, sess, tenant, subscriptionID, cutoff, webhookParallelism)
+		rows, err := s.PGStore.ClaimPendingWebhookDeliveries(ctx, sess, tenant, subscriptionID, cutoff, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -39,13 +58,13 @@ func (s *State) claimWebhooks(ctx context.Context, sess postgres.SessionContext,
 	var claims []webhookClaim
 	for _, item := range s.memWebhookQueue {
 		r := item.Record
-		if (tenant != "" && tenant != item.TenantID) || (subscriptionID != "" && subscriptionID != r.SubscriptionId) {
+		if tenant != item.TenantID || (subscriptionID != "" && subscriptionID != r.SubscriptionId) {
+			continue
+		}
+		if !s.dueWebhookLocked(item, cutoff) {
 			continue
 		}
 		sub := s.hubSubscriptions[r.SubscriptionId]
-		if !sub.GetActive() || sub.TenantId != item.TenantID || r.Status != "pending" || r.NextAttemptAt.AsTime().After(cutoff) {
-			continue
-		}
 		leaseStart := time.Now().UTC()
 		if cutoff.After(leaseStart) {
 			leaseStart = cutoff
@@ -57,7 +76,7 @@ func (s *State) claimWebhooks(ctx context.Context, sess postgres.SessionContext,
 			CallbackURL: sub.CallbackUrl, TMFAPICode: sub.TmfApiCode, HMACSecretRefURI: s.hubSecretRefs[r.SubscriptionId],
 			JetStreamSeq: r.JetstreamSeq, AttemptCount: r.AttemptCount, CEType: item.CEType, EventPayloadJSON: item.EventPayloadJSON,
 		}})
-		if len(claims) == webhookParallelism {
+		if len(claims) == limit {
 			break
 		}
 	}
@@ -107,56 +126,60 @@ func (s *State) dispatchWebhook(ctx context.Context, sess postgres.SessionContex
 	return applied && ok && err == nil, err
 }
 
-func (s *State) ProcessPendingWebhooksAt(ctx context.Context, now time.Time) (int, int, error) {
-	return s.processPendingWebhooksScopedAt(ctx, "", "", now)
+func (s *State) ProcessPendingWebhooksAt(ctx context.Context, at time.Time) (int, int, error) {
+	return s.processPendingWebhooksScopedAt(ctx, "", "", at)
 }
 
-func (s *State) processPendingWebhooksScopedAt(ctx context.Context, tenant, subscription string, now time.Time) (attempted, delivered int, err error) {
-	// Fix eligibility at the start of the pass. Advance delivery timestamps
-	// and retry delays as earlier batches consume their HTTP deadlines.
+func (s *State) processPendingWebhooksScopedAt(ctx context.Context, tenant, subscription string, cutoff time.Time) (int, int, error) {
 	started := time.Now()
-	now = now.UTC()
-	tenants := []string{tenant}
-	if s.PGStore != nil && tenant == "" {
-		provider, _ := s.ProviderIDs()
-		tenants, err = s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provider)
+	cursor := &s.webhookCursor
+	var tenants []string
+	if tenant != "" {
+		cursor = &tenantCursor{}
+		tenants = []string{tenant}
+	} else {
+		var err error
+		tenants, err = s.dueWebhookTenants(ctx, cutoff)
 		if err != nil {
 			return 0, 0, err
 		}
 	}
-	for _, tid := range tenants {
-		provider, _ := s.ProviderIDs()
-		sess := postgres.SessionContext{ProviderID: provider, ScopeMode: "system_projector", AuthorizedTenantIDs: []string{tid}, WriteTenantID: tid}
-		for n := 0; n < 16; n += webhookParallelism {
+	// Fix eligibility at the start of the pass. Advance timestamps by the
+	// time spent on discovery, claims and earlier HTTP requests.
+	cutoff = cutoff.UTC()
+	return runDeliveries(ctx, cursor, tenants, func(tenant string, slots int) (deliveryCounts, error) {
+		sess := s.tenantProjector(tenant)
+		var result deliveryCounts
+		var deliveryErr error
+		for result.attempted < 16 {
 			if ctx.Err() != nil {
-				return attempted, delivered, errors.Join(err, ctx.Err())
+				return result, errors.Join(deliveryErr, ctx.Err())
 			}
-			batch, claimErr := s.claimWebhooks(ctx, sess, subscription, now)
-			if claimErr != nil {
-				err = errors.Join(err, claimErr)
-				break
+			batch, err := s.claimWebhooks(ctx, sess, subscription, cutoff, slots)
+			if err != nil {
+				return result, errors.Join(deliveryErr, err)
 			}
 			var wg sync.WaitGroup
 			var mu sync.Mutex
-			attempted += len(batch)
+			result.attempted += len(batch)
 			for _, c := range batch {
 				wg.Go(func() {
-					ok, e := s.dispatchWebhook(ctx, sess, c, now.Add(time.Since(started)))
+					ok, e := s.dispatchWebhook(ctx, sess, c, cutoff.Add(time.Since(started)))
 					mu.Lock()
 					defer mu.Unlock()
 					if e != nil {
-						err = errors.Join(err, e)
+						deliveryErr = errors.Join(deliveryErr, e)
 					}
 					if ok {
-						delivered++
+						result.delivered++
 					}
 				})
 			}
 			wg.Wait()
-			if len(batch) < webhookParallelism {
+			if len(batch) < slots {
 				break
 			}
 		}
-	}
-	return
+		return result, deliveryErr
+	})
 }

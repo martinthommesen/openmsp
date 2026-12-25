@@ -318,7 +318,7 @@ func (s *ControlPlaneServer) TriggerIncidentPage(ctx context.Context, req *conne
 	if page.DeliveryStatus == "SAVED_QUEUED" {
 		// The command and outbox are committed before contacting the receiver.
 		op := buildOnCallOperationID(page.Id, page.CurrentCycle, page.CurrentStep, false)
-		snapshot, err := s.State.PGStore.GetIncidentPageWithSnapshot(ctx, s.State.pagingSession(page.TenantId), page.TenantId, page.Id)
+		snapshot, err := s.State.PGStore.GetIncidentPageWithSnapshot(ctx, s.State.tenantProjector(page.TenantId), page.TenantId, page.Id)
 		if err != nil {
 			return nil, connect.NewError(connect.CodeUnavailable, err)
 		}
@@ -543,7 +543,7 @@ func (s *ControlPlaneServer) handleInternalAdvanceOnCallStep(w http.ResponseWrit
 		return
 	}
 	ctx := r.Context()
-	sess := s.State.pagingSession(tenant)
+	sess := s.State.tenantProjector(tenant)
 	sess.ActorRole, sess.ActorPseudonymID = caller.Role, caller.SubjectID
 	snap, err := s.State.pageSnapshot(ctx, sess, tenant, req.PageID)
 	if errors.Is(err, pgx.ErrNoRows) {

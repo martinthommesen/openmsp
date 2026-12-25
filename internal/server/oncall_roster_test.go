@@ -124,7 +124,7 @@ func TestOnCallDirectoryChanges(t *testing.T) {
 			if next := read(change); next.ActiveOverride || next.PrimaryResponderPseudonymId != b || next.SecondaryResponderPseudonymId != d {
 				t.Fatal(next)
 			}
-			if got, err := c.cp.resolveStepResponderInternal(ctx, st.pagingSession(c.tenant), c.tenant, team, policy.Msg.Policy.Steps[1], at); err != nil || got != "" {
+			if got, err := c.cp.resolveStepResponderInternal(ctx, st.tenantProjector(c.tenant), c.tenant, team, policy.Msg.Policy.Steps[1], at); err != nil || got != "" {
 				t.Fatalf("pinned subject remains eligible: %s %v", got, err)
 			}
 			claim, err := st.claimNotification(ctx, c.tenant, "", time.Now().Add(time.Minute))

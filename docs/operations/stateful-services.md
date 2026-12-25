@@ -71,6 +71,14 @@ Send a stable `Idempotency-Key` on REST `POST /hub` to make retries safe. Connec
 
 Use `ListWebhookDeliveries` with a subscription ID, an optional lowercase status (`pending`, `delivered`, `dead_letter`) and the previous response’s `next_page_token`. Each page returns up to 50 records by default, with a maximum of 500. New events appear on refresh. Restart from the newest page when changing filters or upgrading the client. Migration 024 adds an index over existing deliveries. Schedule the index build when dispatchers can tolerate a write pause.
 
+### Background delivery and SLA timers
+
+Migration 058 replaces the paging queue index. Allow a write pause on `oncall_notification_outbox` while PostgreSQL builds the new index. Drain in-flight sends and stop paging writers before applying the migration. Pending notifications keep their delivery state and retry deadlines.
+
+Each control-plane replica checks webhooks and on-call notifications in separate one-second loops. Each loop can spend up to ten seconds per pass. It looks for active tenants with due work, shares up to four concurrent requests across them and attempts at most 16 deliveries per tenant. On-call requests stay sequential within a tenant. Retry delays start when an attempt finishes. Dispatch may take several passes during a backlog. Manual replays target one subscription and run separately.
+
+The SLA loop checks tenants with open timers every two seconds, including paused timers. Each loop keeps its own position in memory. If time runs out, the next pass starts after the last tenant assigned work. A restart resets this position. PostgreSQL retains claims and timer progress.
+
 ### Switching to relay-owned webhook delivery
 
 Pause event producers and registration changes. Review the existing subscriptions with a maintenance account. These registrations need a filter or publisher check.

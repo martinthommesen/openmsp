@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,27 +53,20 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]sla.Escal
 
 	if s.PGStore != nil {
 		provID, _ := s.ProviderIDs()
-		tenants, err := s.PGStore.ListActiveTenantIDsForBackgroundOps(ctx, provID)
+		tenants, err := s.PGStore.ListTenantsWithOpenSLAs(ctx, provID)
 		if err != nil {
 			return nil, err
 		}
-		var all []sla.Escalation
-		var scanErr error
-		for _, tid := range tenants {
-			sess := postgres.SessionContext{
-				ScopeMode:           "system_projector",
-				ProviderID:          provID,
-				ActorPseudonymID:    sysActor,
-				AuthorizedTenantIDs: []string{tid},
-				WriteTenantID:       tid,
-			}
+		batches, err := runTenantSweep(ctx, &s.slaCursor, tenants, func(tid string, _ int) ([]sla.Escalation, error) {
+			sess := s.tenantProjector(tid)
+			sess.ActorPseudonymID = sysActor
 			s.mu.RLock()
 			startCursor := s.slaScanCursors[tid]
 			s.mu.RUnlock()
 
 			fired, nextCursor, tErr := s.PGStore.AdvanceTenantSLATimersFromCursor(ctx, sess, tid, sysActor, now, startCursor, 0, encodeSLAPage)
 			if tErr != nil {
-				scanErr = errors.Join(scanErr, fmt.Errorf("advance SLA clocks for tenant %s: %w", tid, tErr))
+				tErr = fmt.Errorf("advance SLA clocks for tenant %s: %w", tid, tErr)
 			}
 
 			s.mu.Lock()
@@ -86,12 +80,9 @@ func (s *State) TickSLATimersAt(ctx context.Context, now time.Time) ([]sla.Escal
 			}
 			s.mu.Unlock()
 
-			all = append(all, fired...)
-			if ctx.Err() != nil {
-				return all, errors.Join(scanErr, ctx.Err())
-			}
-		}
-		return all, scanErr
+			return fired, tErr
+		})
+		return slices.Concat(batches...), err
 	}
 
 	s.mu.Lock()
@@ -467,9 +458,9 @@ func (s *State) startMilestone3BackgroundLoops(ctx context.Context, wg *sync.Wai
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
+			case <-ticker.C:
 				tCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				if _, err := s.TickSLATimersAt(tCtx, now); err != nil && ctx.Err() == nil {
+				if _, err := s.TickSLATimersAt(tCtx, time.Now().UTC()); err != nil && ctx.Err() == nil {
 					logger.Warn("sla_timer_engine tick error", "error", err)
 				}
 				cancel()
