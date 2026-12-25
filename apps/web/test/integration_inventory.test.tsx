@@ -323,3 +323,116 @@ it("keeps the receiver draft after a mismatched registration and clears success 
   await waitForText(host, "No subscriptions registered")
   expect(host.textContent).not.toContain("Webhook registered.")
 })
+
+it("offers only published types and keeps the receiver while switching event source", async () => {
+  let registered:
+    { tmfApiCode: string; callbackUrl: string; queryFilter: string } | undefined
+  const { host, press } = await open(
+    {},
+    {
+      listHubSubscriptions() {
+        return {
+          subscriptions: registered
+            ? [{ ...subscription("active"), ...registered }]
+            : [],
+        }
+      },
+      listWebhookDeliveries() {
+        return { deliveries: [] }
+      },
+      registerHubSubscription(req) {
+        registered = {
+          tmfApiCode: req.tmfApiCode,
+          callbackUrl: req.callbackUrl,
+          queryFilter: req.queryFilter,
+        }
+        return { subscription: { ...subscription("active"), ...registered } }
+      },
+    },
+  )
+  await press("Webhooks")
+  const source = findLabeledControl<HTMLSelectElement>(
+    host,
+    "Event source",
+    "select",
+  )
+  const type = () =>
+    findLabeledControl<HTMLSelectElement>(host, "Event type", "select")
+  const text = findLabeledControl<HTMLInputElement>(
+    host,
+    "Event data contains",
+    "input",
+  )
+  const address = findLabeledControl<HTMLInputElement>(
+    host,
+    "HTTPS Callback URL",
+    "input",
+  )
+  expect([...source.options].map((o) => o.value)).toEqual([
+    "TMF621",
+    "TMF635",
+    "TMF638",
+    "TMF639",
+    "TMF641",
+    "TMF642",
+    "TMF655",
+    "TMF656",
+  ])
+  await act(async () =>
+    setControlValue(address, "https://hooks.example.test/events"),
+  )
+  await act(async () => setControlValue(type(), "io.openmsp.v1.sla.breached"))
+  await act(async () => setControlValue(text, " R&D + sales "))
+  await act(async () => setControlValue(source, "TMF635"))
+  expect(host.textContent).toContain("Statement issued")
+  expect(address.value).toBe("https://hooks.example.test/events")
+  await act(async () => setControlValue(source, "TMF642"))
+  expect(type().value).toBe("")
+  expect(type().options).toHaveLength(3)
+  await act(async () => setControlValue(type(), "io.openmsp.v1.alarm.updated"))
+  await press("Register Hub Subscription")
+  await waitForText(host, "Webhook registered.")
+  expect(registered).toEqual({
+    tmfApiCode: "TMF642",
+    callbackUrl: "https://hooks.example.test/events",
+    queryFilter:
+      "eventType=io.openmsp.v1.alarm.updated&contains=R%26D+%2B+sales",
+  })
+  await waitForText(host, "Alarm state changed · Data contains “R&D + sales”")
+  expect(source.value).toBe("TMF621")
+  expect(text.value).toBe("")
+  expect(address.value).toBe("")
+})
+
+it("keeps unsupported registrations visible for history and removal without promising new events", async () => {
+  const { host, press } = await open(
+    {},
+    {
+      listHubSubscriptions: () => ({
+        subscriptions: [
+          {
+            ...subscription("stale"),
+            queryFilter: "eventType=AlarmCreateEvent",
+          },
+        ],
+      }),
+      listWebhookDeliveries: () => ({
+        deliveries: [
+          {
+            id: 52n,
+            subscriptionId: "stale",
+            status: "delivered",
+            jetstreamSeq: 400n,
+          },
+        ],
+      }),
+    },
+  )
+  await press("Webhooks")
+  await waitForText(host, "Needs review")
+  await waitForText(host, "Delivery #52")
+  expect(host.textContent).not.toContain("token=private")
+  await press("Unsubscribe")
+  await waitForText(host, "eventType=AlarmCreateEvent")
+  await press("Cancel")
+})

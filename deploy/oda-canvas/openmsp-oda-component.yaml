@@ -28,7 +28,6 @@ spec:
   maintainers:
     - name: OpenMSP Maintainers
       email: maintainers@openmsp.dev
-
   coreFunction:
     exposedAPIs:
       - name: party-management
@@ -112,7 +111,6 @@ spec:
         path: /openmsp-core-operations/tmf-api/serviceProblemManagement/v5
         port: 8080
     dependentAPIs: []
-
   eventNotification:
     publishedEvents:
       - name: trouble-ticket-events
@@ -121,75 +119,81 @@ spec:
         port: 8080
         hub: /openmsp-core-operations/tmf-api/troubleTicket/v5/hub
         resources:
-          - TroubleTicketCreateEvent
-          - TroubleTicketStatusChangeEvent
+          - io.openmsp.v1.work_item.upserted
+          - io.openmsp.v1.sla.state_changed
+          - io.openmsp.v1.sla.warned_75
+          - io.openmsp.v1.sla.warned_90
+          - io.openmsp.v1.sla.breached
       - name: alarm-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/alarmManagement/v5/hub
         resources:
-          - AlarmCreateEvent
-          - AlarmStateChangeEvent
-          - AlarmAckStateChangeEvent
+          - io.openmsp.v1.alarm.upserted
+          - io.openmsp.v1.alarm.updated
       - name: service-order-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/serviceOrdering/v5/hub
         resources:
-          - ServiceOrderCreateEvent
-          - ServiceOrderStateChangeEvent
+          - io.openmsp.v1.work_item.upserted
+          - io.openmsp.v1.sla.state_changed
+          - io.openmsp.v1.sla.warned_75
+          - io.openmsp.v1.sla.warned_90
+          - io.openmsp.v1.sla.breached
       - name: change-management-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/changeManagement/v5/hub
         resources:
-          - ChangeRequestCreateEvent
-          - ChangeRequestStatusChangeEvent
+          - io.openmsp.v1.work_item.upserted
+          - io.openmsp.v1.sla.state_changed
+          - io.openmsp.v1.sla.warned_75
+          - io.openmsp.v1.sla.warned_90
+          - io.openmsp.v1.sla.breached
       - name: service-problem-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/serviceProblemManagement/v5/hub
         resources:
-          - ServiceProblemCreateEvent
-          - ServiceProblemStatusChangeEvent
+          - io.openmsp.v1.work_item.upserted
+          - io.openmsp.v1.sla.state_changed
+          - io.openmsp.v1.sla.warned_75
+          - io.openmsp.v1.sla.warned_90
+          - io.openmsp.v1.sla.breached
       - name: usage-management-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/usageManagement/v5/hub
         resources:
-          - UsageCreateEvent
-          - UsageStateChangeEvent
+          - io.openmsp.v1.metering.usage_statement.generated
       - name: service-inventory-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/serviceInventory/v5/hub
         resources:
-          - ServiceCreateEvent
-          - ServiceAttributeValueChangeEvent
+          - io.openmsp.v1.topology.assertion
       - name: resource-inventory-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
         hub: /openmsp-core-operations/tmf-api/resourceInventory/v5/hub
         resources:
-          - ResourceCreateEvent
-          - ResourceAttributeValueChangeEvent
+          - io.openmsp.v1.topology.assertion
     subscribedEvents:
-      - name: observability-and-gitops-events
+      - name: alarm-ingestion
         implementation: openmsp-signal-ingestor
         apiType: cloudevents
         port: 8080
         callback: /openmsp-core-operations/ingest/v1/cloudevents
         resources:
           - AlarmCreateEvent
-          - ResourceAttributeValueChangeEvent
-
   managementFunction:
     exposedAPIs:
       - name: metrics
@@ -197,7 +201,6 @@ spec:
         implementation: openmsp-control-plane
         path: /metrics
         port: 9090
-
   securityFunction:
     canvasSystemRole: OpenMSPPlatformAdmin
     exposedAPIs:

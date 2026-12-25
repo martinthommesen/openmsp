@@ -5,11 +5,11 @@ import { runWithResilientRpc } from "../runtime/openmsp_data"
 import {
   callbackError,
   bindingSecretError,
-  hubApis,
   readScope,
   secretError,
   type ExecutionPlane,
 } from "../runtime/integration_config"
+import { hubApis, webhookEvents, eventQuery } from "../runtime/webhook_events"
 import { canonicalizeJsonForCompare } from "../runtime/json_compare"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { useDraft } from "./TenantWorkspace"
@@ -345,7 +345,13 @@ export function ConnectorForm({
   )
 }
 
-const emptySubscription = { api: "TMF621", url: "", filter: "", secret: "" }
+const emptySubscription = {
+  api: "TMF621",
+  url: "",
+  eventType: "",
+  filter: "",
+  secret: "",
+}
 
 export function SubscriptionForm({
   headingId,
@@ -355,7 +361,10 @@ export function SubscriptionForm({
   saved,
 }: FormProps) {
   const apiId = useId()
+  const eventId = useId()
   const [input, setInput] = useState(emptySubscription)
+  const events = webhookEvents(input.api)
+  const single = events.length === 1 ? events[0] : undefined
   const [error, setError] = useState("")
   const commands = useCommandAttempts(tenantId)
   const pending = commands.pending("subscribe")
@@ -375,7 +384,7 @@ export function SubscriptionForm({
           tenantId,
           tmfApiCode: input.api,
           callbackUrl: input.url.trim(),
-          queryFilter: input.filter.trim(),
+          queryFilter: eventQuery(input.eventType, input.filter),
           hmacSecretRefUri: input.secret.trim(),
         },
         async (body, signal) => {
@@ -432,20 +441,55 @@ export function SubscriptionForm({
           {...stylex.props(ui.formStack, styles.fields)}
         >
           <label htmlFor={apiId} {...stylex.props(ui.label)}>
-            TMF Open API v5 Code
+            Event source
             <select
               id={apiId}
+              aria-describedby={single ? eventId : undefined}
               value={input.api}
-              onChange={(e) => setInput({ ...input, api: e.target.value })}
+              onChange={(e) =>
+                setInput({ ...input, api: e.target.value, eventType: "" })
+              }
               {...stylex.props(ui.field, ui.full)}
             >
-              {hubApis.map(([code, name]) => (
+              {hubApis.map(({ code, name }) => (
                 <option value={code} key={code}>
-                  {code} {name}
+                  {name} · {code}
                 </option>
               ))}
             </select>
           </label>
+          {single ? (
+            <p id={eventId} {...stylex.props(ui.meta)}>
+              Event type · {single.label}
+            </p>
+          ) : (
+            <label htmlFor={eventId} {...stylex.props(ui.label)}>
+              Event type
+              <select
+                id={eventId}
+                value={input.eventType}
+                onChange={(e) =>
+                  setInput({ ...input, eventType: e.target.value })
+                }
+                {...stylex.props(ui.field, ui.full)}
+              >
+                <option value="">All event types</option>
+                {events.map(({ type, label }) => (
+                  <option key={type} value={type}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <ValidatedField
+            label="Event data contains"
+            optional
+            hint="Match text anywhere in the JSON data, ignoring case. Leave blank to skip the text filter."
+            value={input.filter}
+            onChange={(filter) => setInput({ ...input, filter })}
+            announce={announce}
+          />
           <ValidatedField
             label="HTTPS Callback URL"
             kind="url"
@@ -455,14 +499,6 @@ export function SubscriptionForm({
             onChange={(url) => setInput({ ...input, url })}
             announce={announce}
             problem={callbackError(input.url)}
-          />
-          <ValidatedField
-            label="Event Filter Query"
-            optional
-            hint={"Leave blank to send all " + input.api + " events."}
-            value={input.filter}
-            onChange={(filter) => setInput({ ...input, filter })}
-            announce={announce}
           />
           <ValidatedField
             label="HMAC Signing Secret Reference"

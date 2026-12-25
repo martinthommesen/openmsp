@@ -8,6 +8,7 @@ import (
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/hub"
+	"github.com/martinthommesen/openmsp/schemas/webhooks"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -197,19 +198,30 @@ func (m tmfOpenAPISpecMeta) document(base string) map[string]any {
 		itemParams = append(itemParams, tenant)
 	}
 	items["parameters"] = itemParams
-	return map[string]any{
-		"openapi": "3.0.3",
-		"info":    map[string]any{"title": m.Title, "version": "5.0.0"},
-		"paths": map[string]any{
-			listPath:           collection,
-			listPath + "/{id}": items,
-			hubPath:            map[string]any{"post": tmfOperation("Register an event subscription", 201, 400)},
-			hubPath + "/{id}": map[string]any{
-				"parameters": []map[string]any{idParam},
-				"get":        tmfOperation("Retrieve an event subscription", 200, 404),
-				"delete":     tmfOperation("Unregister an event subscription", 204, 404),
-			},
+	paths := map[string]any{
+		listPath:           collection,
+		listPath + "/{id}": items,
+		hubPath + "/{id}": map[string]any{
+			"parameters": []map[string]any{idParam},
+			"get":        tmfOperation("Retrieve an event subscription", 200, 404),
+			"delete":     tmfOperation("Unregister an event subscription", 204, 404),
 		},
+	}
+	if types := webhooks.Types(m.Code); len(types) > 0 {
+		register := tmfOperation("Register an event subscription", 201, 400)
+		register["x-openmsp-event-types"] = types
+		register["parameters"] = []map[string]any{{"name": "Idempotency-Key", "in": "header", "schema": map[string]any{"type": "string"}}}
+		register["requestBody"] = map[string]any{"required": true, "content": map[string]any{"application/json": map[string]any{
+			"schema": map[string]any{"type": "object", "required": []string{"callback"}, "properties": map[string]any{
+				"tenantId": map[string]any{"type": "string", "description": "Required for accounts without a bound organization."},
+				"callback": map[string]any{"type": "string", "format": "uri", "description": "HTTPS receiver for CloudEvents 1.0."},
+				"query":    map[string]any{"type": "string", "description": "URL-encoded eventType (exact CloudEvents type) and/or contains (case-insensitive substring of the JSON data). Omit to receive every event.", "example": "eventType=" + types[0]},
+			}},
+		}}}
+		paths[hubPath] = map[string]any{"post": register}
+	}
+	return map[string]any{
+		"openapi": "3.0.3", "info": map[string]any{"title": m.Title, "version": "5.0.0"}, "paths": paths,
 	}
 }
 

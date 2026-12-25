@@ -39,7 +39,8 @@ func (s *State) enqueueMemoryWebhookLocked(tenant, api, eventType string, seq ui
 			}
 			s.hubSubLastDispatchedSeq[sub.Id] = seq
 		}
-		if !hub.Matches(sub.QueryFilter, eventType, raw) {
+		filter, err := hub.ParseFilter(api, sub.QueryFilter)
+		if err != nil || !filter.Matches(eventType, raw) {
 			continue
 		}
 		rec := &v1.WebhookDeliveryRecord{

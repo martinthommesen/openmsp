@@ -41,7 +41,9 @@ func TestTMFDiscoveryFormatsMatch(t *testing.T) {
 				t.Fatalf("YAML and JSON differ: %s / %s", left, right)
 			}
 			paths := asJSON["paths"].(map[string]any)
-			if len(paths) != 4 || paths[base+spec.ListPath] == nil || paths[spec.hubPath(base)+"/{id}"] == nil {
+			_, registers := paths[spec.hubPath(base)]
+			want := spec.Code != "TMF632" && spec.Code != "TMF633" && spec.Code != "TMF669"
+			if registers != want || paths[base+spec.ListPath] == nil || paths[base+spec.ListPath+"/{id}"] == nil || paths[spec.hubPath(base)+"/{id}"] == nil {
 				t.Fatalf("missing routes for %s", spec.Code)
 			}
 			if spec.WorkKind != 0 {

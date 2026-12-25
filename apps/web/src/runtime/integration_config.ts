@@ -6,20 +6,6 @@ import {
 
 export type ExecutionPlane = "EDGE_MTLS" | "CONTROL_PLANE"
 
-export const hubApis = [
-  ["TMF621", "Trouble Ticket"],
-  ["TMF632", "Party"],
-  ["TMF633", "Service Catalog"],
-  ["TMF635", "Usage"],
-  ["TMF638", "Service Inventory"],
-  ["TMF639", "Resource Inventory"],
-  ["TMF641", "Service Ordering"],
-  ["TMF642", "Alarm"],
-  ["TMF655", "Change"],
-  ["TMF656", "Service Problem"],
-  ["TMF669", "Party Role"],
-] as const
-
 export function secretError(tenantId: string, ref: string) {
   const value = ref.trim()
   if (!value) return

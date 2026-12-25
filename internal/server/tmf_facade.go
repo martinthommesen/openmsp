@@ -24,6 +24,7 @@ import (
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 	"github.com/martinthommesen/openmsp/internal/telemetry"
+	"github.com/martinthommesen/openmsp/schemas/webhooks"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -561,6 +562,10 @@ func hubSubscriptionToTMF(basePath, hubPath string, sub *v1.HubSubscription) map
 func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath string, spec tmfOpenAPISpecMeta) {
 	hubPath, tmfCode := spec.hubPath(basePath), spec.Code
 	mux.HandleFunc(hubPath, func(w http.ResponseWriter, r *http.Request) {
+		if !webhooks.Publishes(tmfCode) {
+			writeTMFError(w, http.StatusNotFound, "404", tmfCode+" does not publish events")
+			return
+		}
 		caller, ok := s.authenticateTMF(w, r)
 		if !ok {
 			return
@@ -597,7 +602,8 @@ func (s *ControlPlaneServer) mountHubEndpoints(mux *http.ServeMux, basePath stri
 		}
 		writeTMFJSON(w, http.StatusCreated, hubSubscriptionToTMF(basePath, hubPath, res.Msg.Subscription))
 	})
-
+	// All subscriptions remain inspectable and removable, including those
+	// for APIs with no current publishers.
 	mux.HandleFunc(hubPath+"/", func(w http.ResponseWriter, r *http.Request) {
 		caller, ok := s.authenticateTMF(w, r)
 		if !ok {

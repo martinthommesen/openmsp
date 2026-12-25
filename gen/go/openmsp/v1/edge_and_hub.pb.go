@@ -1439,11 +1439,14 @@ func (x *StreamEdgeAssertionsResponse) GetLatestJetstreamSeq() uint64 {
 }
 
 type HubSubscription struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	TenantId      string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	TmfApiCode    string                 `protobuf:"bytes,3,opt,name=tmf_api_code,json=tmfApiCode,proto3" json:"tmf_api_code,omitempty"`
-	CallbackUrl   string                 `protobuf:"bytes,4,opt,name=callback_url,json=callbackUrl,proto3" json:"callback_url,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Id          string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	TenantId    string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	TmfApiCode  string                 `protobuf:"bytes,3,opt,name=tmf_api_code,json=tmfApiCode,proto3" json:"tmf_api_code,omitempty"`
+	CallbackUrl string                 `protobuf:"bytes,4,opt,name=callback_url,json=callbackUrl,proto3" json:"callback_url,omitempty"`
+	// URL-encoded query. "eventType" selects one exact CloudEvents type.
+	// "contains" matches text in the JSON data, ignoring case. Both must
+	// match if supplied. Omit both to receive all events for this API.
 	QueryFilter   string                 `protobuf:"bytes,5,opt,name=query_filter,json=queryFilter,proto3" json:"query_filter,omitempty"`
 	Active        bool                   `protobuf:"varint,6,opt,name=active,proto3" json:"active,omitempty"`
 	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
@@ -1623,13 +1626,16 @@ func (x *WebhookDeliveryRecord) GetNextAttemptAt() *timestamppb.Timestamp {
 }
 
 type RegisterHubSubscriptionRequest struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	IdempotencyKey   string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	TenantId         string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	TmfApiCode       string                 `protobuf:"bytes,3,opt,name=tmf_api_code,json=tmfApiCode,proto3" json:"tmf_api_code,omitempty"`
-	CallbackUrl      string                 `protobuf:"bytes,4,opt,name=callback_url,json=callbackUrl,proto3" json:"callback_url,omitempty"`
-	QueryFilter      string                 `protobuf:"bytes,5,opt,name=query_filter,json=queryFilter,proto3" json:"query_filter,omitempty"`
-	HmacSecretRefUri string                 `protobuf:"bytes,6,opt,name=hmac_secret_ref_uri,json=hmacSecretRefUri,proto3" json:"hmac_secret_ref_uri,omitempty"`
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	IdempotencyKey string                 `protobuf:"bytes,1,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	TenantId       string                 `protobuf:"bytes,2,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	TmfApiCode     string                 `protobuf:"bytes,3,opt,name=tmf_api_code,json=tmfApiCode,proto3" json:"tmf_api_code,omitempty"`
+	CallbackUrl    string                 `protobuf:"bytes,4,opt,name=callback_url,json=callbackUrl,proto3" json:"callback_url,omitempty"`
+	// URL-encoded query. "eventType" selects one exact CloudEvents type.
+	// "contains" matches text in the JSON data, ignoring case. Both must
+	// match if supplied. Omit both to receive all events for this API.
+	QueryFilter      string `protobuf:"bytes,5,opt,name=query_filter,json=queryFilter,proto3" json:"query_filter,omitempty"`
+	HmacSecretRefUri string `protobuf:"bytes,6,opt,name=hmac_secret_ref_uri,json=hmacSecretRefUri,proto3" json:"hmac_secret_ref_uri,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }

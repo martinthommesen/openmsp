@@ -22,10 +22,10 @@ import { canAdministerTenant, type OidcPersonaRole } from "./persona"
 import {
   bindingSecretError,
   callbackError,
-  hubApis,
   readScope,
   secretError,
 } from "./integration_config"
+import { describeEvents, webhookEvents } from "./webhook_events"
 
 function invalid(message: string): never {
   throw new ConnectError(message, Code.InvalidArgument)
@@ -60,8 +60,7 @@ function validateBinding(b: ConnectorBinding) {
 
 function apiCode(text: string) {
   const code = text.trim().toUpperCase()
-  if (!hubApis.some(([id]) => id === code))
-    invalid("Choose a supported TMF API.")
+  if (!webhookEvents(code).length) invalid("Choose a supported TMF API.")
   return code
 }
 
@@ -159,7 +158,7 @@ export function demoIntegrations(
       tenantId: DEMO_IDS.tenantFjordBank,
       tmfApiCode: "TMF621",
       callbackUrl: "https://siem.fjordbank.no/webhooks/tmf621",
-      queryFilter: "eventType=TroubleTicketStateChangeEvent",
+      queryFilter: "eventType=io.openmsp.v1.work_item.upserted",
       active: true,
       createdAt: started,
     },
@@ -361,10 +360,15 @@ export function demoIntegrations(
           callbackError(callbackUrl) ||
           secretError(req.tenantId, req.hmacSecretRefUri)
         if (problem) invalid(problem)
+        const code = apiCode(req.tmfApiCode)
+        if (!describeEvents(code, req.queryFilter))
+          invalid(
+            "Choose an event published by this API and provide a valid event filter.",
+          )
         const sub = create(HubSubscriptionSchema, {
           id: newUuidV7(),
           tenantId: req.tenantId,
-          tmfApiCode: apiCode(req.tmfApiCode),
+          tmfApiCode: code,
           callbackUrl,
           queryFilter: req.queryFilter,
           active: true,

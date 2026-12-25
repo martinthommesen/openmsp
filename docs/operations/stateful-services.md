@@ -57,7 +57,7 @@ Each pending event holds a reference to its payload until JetStream acknowledges
 
 ## Webhook registration boundary
 
-In **Integrations → Webhooks**, select the target tenant and API, then enter the receiver’s HTTPS address. A blank event filter subscribes to all events for that API. Leave the signing reference empty only when the receiver accepts unsigned deliveries. Select a subscription to inspect delivery attempts. **Replay Dead Letters** can immediately resend every dead letter for the selected subscription, including those outside the visible page. Check the tenant and destination before confirming.
+In **Integrations → Webhooks**, choose the tenant and **Event source**. Choose **Event type** if the API publishes more than one type. For an optional case-insensitive search of the JSON data, enter literal text in **Event data contains**. The console encodes it for the request. To receive all events, leave the type unrestricted and the search empty. Check the receiver’s HTTPS address before registering. Leave the signing reference empty only when the receiver accepts unsigned deliveries. Select a subscription to inspect delivery attempts. **Replay Dead Letters** can immediately resend every dead letter for the selected subscription, including those outside the visible page. Check the tenant and destination before confirming.
 
 **Unsubscribe** permanently removes the subscription, queued deliveries and delivery history. Export any records you need first. Review the tenant, API, subscription ID, filter and receiver before selecting **Confirm removal**. Requests already sent can still arrive. Registering again starts a new subscription with a new cutoff and does not restore earlier events.
 
@@ -73,7 +73,17 @@ Use `ListWebhookDeliveries` with a subscription ID, an optional lowercase status
 
 ### Switching to relay-owned webhook delivery
 
-Pause event producers and registration changes. Drain the running relay and dispatchers and keep a record of receiver progress. Stop all old control-plane replicas before bringing up the new ones. Resume producers and verify a fresh notification including its source, ID and payload at each receiver. Confirm that `wal_relay_pending` drains and `tmf_webhook_deliveries` advances. A callback missing from history cannot be replayed from a dead letter. Reconcile historical gaps, including usage and inventory, against the corresponding resource lists before resuming automation.
+Pause event producers and registration changes. Review the existing subscriptions with a maintenance account. These registrations need a filter or publisher check.
+
+```sql
+SELECT tenant_id, id, tmf_api_code, query_filter
+FROM public.tmf_hub_subscriptions
+WHERE active AND (query_filter <> '' OR tmf_api_code IN ('TMF632', 'TMF633', 'TMF669'));
+```
+
+Compare every result with the [published events and filter syntax](../architecture/01-tmf-oda-mapping.md#webhook-events). A subscription with an unsupported API or invalid filter receives no new events. Export history and record the receiver address and signing reference before removing one. Arrange polling for APIs without a publisher. For the remaining APIs, register any required replacements with valid filters after the upgrade and before resuming producers. The console flags unsupported registrations with **Needs review**.
+
+Drain the running relay and dispatchers and keep a record of receiver progress. Stop all old control-plane replicas before bringing up the new ones. Resume producers and verify a fresh notification including its source, ID and payload at each receiver. Confirm that `wal_relay_pending` drains and `tmf_webhook_deliveries` advances. A callback missing from history cannot be replayed from a dead letter. Reconcile historical gaps, including usage and inventory, against the corresponding resource lists before resuming automation.
 
 Before migration 009, inspect `tmf_hub_subscriptions` for subscriptions with `created_seq = 0`. Pause writers and complete webhook dispatch through the drained relay position. Reconcile undelivered events before proceeding. Read `state.last_seq` using `nats stream info OPENMSP_WAL --json` on the application's JetStream account. Pass that integer as `-c app.hub_cutover_seq=<sequence>` in the migration connection's `options`, alongside the relay drain setting if applicable. Use zero only for a stream with no previous messages. Migration 009 anchors subscriptions of unknown origin at this cutoff. Queued deliveries and subscriptions with known positive start positions are preserved.
 

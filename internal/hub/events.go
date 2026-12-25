@@ -3,8 +3,6 @@
 package hub
 
 import (
-	"strings"
-
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/sla"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -69,30 +67,4 @@ func TimerUpdates(wi *v1.WorkItem, step sla.TickResult) ([]string, []byte, error
 		events = append(events, prefix+e.ThresholdKind)
 	}
 	return events, payload, nil
-}
-
-// Matches requires each nonempty term (or the value after '=') to occur
-// in the event type or data. The filter is a text search, not a JSON path.
-func Matches(filter, eventType string, payload []byte) bool {
-	if filter == "" {
-		return true
-	}
-	eventType = strings.ToLower(eventType)
-	var text string
-	for clause := range strings.SplitSeq(filter, "&") {
-		if _, value, ok := strings.Cut(clause, "="); ok {
-			clause = value
-		}
-		term := strings.ToLower(strings.TrimSpace(clause))
-		if term == "" || strings.Contains(eventType, term) {
-			continue
-		}
-		if text == "" {
-			text = strings.ToLower(string(payload))
-		}
-		if !strings.Contains(text, term) {
-			return false
-		}
-	}
-	return true
 }

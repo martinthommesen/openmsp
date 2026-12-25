@@ -52,80 +52,36 @@ spec:
     dependentAPIs: []
   eventNotification:
     publishedEvents:
-      - name: trouble-ticket-events
+      {{- $work := list "io.openmsp.v1.work_item.upserted" "io.openmsp.v1.sla.state_changed" "io.openmsp.v1.sla.warned_75" "io.openmsp.v1.sla.warned_90" "io.openmsp.v1.sla.breached" }}
+      {{- $inventory := list "io.openmsp.v1.topology.assertion" }}
+      {{- range $topic := list
+        (dict "name" "trouble-ticket" "path" "troubleTicket" "events" $work)
+        (dict "name" "alarm" "path" "alarmManagement" "events" (list "io.openmsp.v1.alarm.upserted" "io.openmsp.v1.alarm.updated"))
+        (dict "name" "service-order" "path" "serviceOrdering" "events" $work)
+        (dict "name" "change-management" "path" "changeManagement" "events" $work)
+        (dict "name" "service-problem" "path" "serviceProblemManagement" "events" $work)
+        (dict "name" "usage-management" "path" "usageManagement" "events" (list "io.openmsp.v1.metering.usage_statement.generated"))
+        (dict "name" "service-inventory" "path" "serviceInventory" "events" $inventory)
+        (dict "name" "resource-inventory" "path" "resourceInventory" "events" $inventory)
+      }}
+      - name: {{ $topic.name }}-events
         implementation: openmsp-event-hub
         apiType: cloudevents
         port: 8080
-        hub: {{ printf "/%s%s/troubleTicket/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
+        hub: {{ printf "/%s%s/%s/v5/hub" $comp $.Values.controlPlane.tmfFacade.basePath $topic.path }}
         resources:
-          - TroubleTicketCreateEvent
-          - TroubleTicketStatusChangeEvent
-      - name: alarm-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/alarmManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - AlarmCreateEvent
-          - AlarmStateChangeEvent
-          - AlarmAckStateChangeEvent
-      - name: service-order-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/serviceOrdering/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - ServiceOrderCreateEvent
-          - ServiceOrderStateChangeEvent
-      - name: change-management-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/changeManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - ChangeRequestCreateEvent
-          - ChangeRequestStatusChangeEvent
-      - name: service-problem-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/serviceProblemManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - ServiceProblemCreateEvent
-          - ServiceProblemStatusChangeEvent
-      - name: usage-management-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/usageManagement/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - UsageCreateEvent
-          - UsageStateChangeEvent
-      - name: service-inventory-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/serviceInventory/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - ServiceCreateEvent
-          - ServiceAttributeValueChangeEvent
-      - name: resource-inventory-events
-        implementation: openmsp-event-hub
-        apiType: cloudevents
-        port: 8080
-        hub: {{ printf "/%s%s/resourceInventory/v5/hub" $comp .Values.controlPlane.tmfFacade.basePath }}
-        resources:
-          - ResourceCreateEvent
-          - ResourceAttributeValueChangeEvent
+          {{- range $event := $topic.events }}
+          - {{ $event }}
+          {{- end }}
+      {{- end }}
     subscribedEvents:
-      - name: observability-and-gitops-events
+      - name: alarm-ingestion
         implementation: openmsp-signal-ingestor
         apiType: cloudevents
         port: 8080
         callback: {{ printf "/%s/ingest/v1/cloudevents" $comp }}
         resources:
           - AlarmCreateEvent
-          - ResourceAttributeValueChangeEvent
   managementFunction:
     exposedAPIs:
       - name: metrics

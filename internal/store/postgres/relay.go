@@ -192,12 +192,20 @@ func (s *Store) AcknowledgeWAL(ctx context.Context, receipts []WALReceipt) error
 		}
 		var match hubCandidate
 		var batch hubBatch
+		var subID string
+		var filter hub.Filter
+		var filterErr error
 		_, err = pgx.ForEachRow(rows, []any{
 			&match.event, &match.created, &match.seq, &match.subscription, &match.api,
 			&match.entity, &match.kind, &match.layer, &match.filter, &match.eventType, &match.payload,
 		}, func() error {
 			if api := match.route(); api != "" && match.api == api {
-				batch.add(match)
+				// Rows are ordered by subscription. Parse each query once.
+				if match.subscription != subID {
+					subID = match.subscription
+					filter, filterErr = hub.ParseFilter(api, match.filter)
+				}
+				batch.add(match, filterErr == nil && filter.Matches(match.eventType, match.payload))
 			}
 			return nil
 		})
@@ -237,12 +245,12 @@ type hubBatch struct {
 	matched            []bool
 }
 
-func (b *hubBatch) add(c hubCandidate) {
+func (b *hubBatch) add(c hubCandidate, matched bool) {
 	b.ids = append(b.ids, c.event)
 	b.created = append(b.created, c.created)
 	b.subscriptions = append(b.subscriptions, c.subscription)
 	b.sequences = append(b.sequences, c.seq)
-	b.matched = append(b.matched, hub.Matches(c.filter, c.eventType, c.payload))
+	b.matched = append(b.matched, matched)
 }
 
 // The per-subscription watermark records every considered event, even

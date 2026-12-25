@@ -1038,7 +1038,7 @@ describe("Milestone 5 & v1.0.1 GA Hardened Web Workspaces", () => {
     )
     const filter = findLabeledControl<HTMLInputElement>(
       host,
-      "Event Filter Query",
+      "Event data contains",
       "input",
     )
     expect(callback.value).toBe("")

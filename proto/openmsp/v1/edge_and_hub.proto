@@ -209,6 +209,9 @@ message HubSubscription {
   string tenant_id = 2;
   string tmf_api_code = 3;
   string callback_url = 4;
+  // URL-encoded query. "eventType" selects one exact CloudEvents type.
+  // "contains" matches text in the JSON data, ignoring case. Both must
+  // match if supplied. Omit both to receive all events for this API.
   string query_filter = 5;
   bool active = 6;
   google.protobuf.Timestamp created_at = 7;
@@ -229,6 +232,9 @@ message RegisterHubSubscriptionRequest {
   string tenant_id = 2;
   string tmf_api_code = 3;
   string callback_url = 4;
+  // URL-encoded query. "eventType" selects one exact CloudEvents type.
+  // "contains" matches text in the JSON data, ignoring case. Both must
+  // match if supplied. Omit both to receive all events for this API.
   string query_filter = 5;
   string hmac_secret_ref_uri = 6;
 }

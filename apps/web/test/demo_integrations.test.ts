@@ -140,3 +140,37 @@ it("scopes delivery cursors to the subscription and status and retires the queue
     }),
   ).rejects.toMatchObject({ code: Code.AlreadyExists })
 })
+
+it("rejects silent APIs and mismatched, empty or malformed webhook filters", async () => {
+  const { eventHub } = createDemoFallbackClients({
+    getCurrentPersona: () => lead,
+  })
+  const register = (tmfApiCode: string, queryFilter: string) =>
+    eventHub.registerHubSubscription({
+      idempotencyKey: "register-" + tmfApiCode + queryFilter,
+      tenantId,
+      tmfApiCode,
+      queryFilter,
+      callbackUrl: "https://receiver.example.test/webhooks",
+    })
+  for (const code of ["TMF632", "TMF633", "TMF669"])
+    await expect(register(code, "")).rejects.toMatchObject({
+      code: Code.InvalidArgument,
+    })
+  for (const filter of [
+    "eventType=io.openmsp.v1.alarm.updated",
+    "contains=",
+    "contains=%ZZ",
+    "contains=%FF",
+    "?contains=stale",
+    "a=b",
+    "contains=a&contains=b",
+  ]) {
+    await expect(register("TMF641", filter)).rejects.toMatchObject({
+      code: Code.InvalidArgument,
+    })
+  }
+  const query = "eventType=io.openmsp.v1.sla.breached&contains=R%26D"
+  const added = await register("TMF641", query)
+  expect(added.subscription?.queryFilter).toBe(query)
+})

@@ -1,10 +1,12 @@
 package hub
 
 import (
+	"slices"
 	"testing"
 
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/internal/sla"
+	"github.com/martinthommesen/openmsp/schemas/webhooks"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -36,6 +38,30 @@ func TestTopologyNotifications(t *testing.T) {
 	} {
 		if got := TopologyAPI(layer); got != api {
 			t.Errorf("layer %q: got %q, want %q", layer, got, api)
+		}
+	}
+}
+
+func TestProducerTypesMatchCatalog(t *testing.T) {
+	wi := &v1.WorkItem{Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET}
+	work := []string{WorkItemUpserted}
+	for _, threshold := range []string{"", "warned_75", "warned_90", "breached"} {
+		step := sla.TickResult{Notify: true}
+		if threshold != "" {
+			step.Escalations = []sla.Escalation{{ThresholdKind: threshold}}
+		}
+		events, _, err := TimerUpdates(wi, step)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work = append(work, events...)
+	}
+	for api, events := range map[string][]string{
+		TroubleTicket: work, ServiceOrder: work, Problem: work, Change: work,
+		Service: {TopologyAssertion}, Resource: {TopologyAssertion}, Alarm: {AlarmUpserted, AlarmUpdated}, Usage: {UsageGenerated},
+	} {
+		if got := webhooks.Types(api); !slices.Equal(got, events) {
+			t.Errorf("%s publishes %v, catalog lists %v", api, events, got)
 		}
 	}
 }

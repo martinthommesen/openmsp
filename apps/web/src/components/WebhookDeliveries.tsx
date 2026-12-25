@@ -3,6 +3,7 @@ import { Button, InlineAlert, ModalDialog, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query"
 import { useId, useRef, useState } from "react"
+import { describeEvents } from "../runtime/webhook_events"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
@@ -53,6 +54,8 @@ export function WebhookDeliveries({
   const selector = useRef<HTMLSelectElement>(null)
   const list = useRef<HTMLOListElement>(null)
   const selected = subscriptions.find((sub) => sub.id === selection)
+  const rules =
+    selected && describeEvents(selected.tmfApiCode, selected.queryFilter)
   const commands = useCommandAttempts(tenantId)
   const [review, setReview] = useState<{
     sub: HubSubscription
@@ -237,9 +240,13 @@ export function WebhookDeliveries({
             <div {...stylex.props(ui.rowBetween)}>
               <div {...stylex.props(ui.buttonRow)}>
                 <strong>{selected.tmfApiCode}</strong>
-                <StatusBadge tone={selected.active ? "healthy" : "neutral"}>
-                  {selected.active ? "Active" : "Paused"}
-                </StatusBadge>
+                {rules ? (
+                  <StatusBadge tone={selected.active ? "healthy" : "neutral"}>
+                    {selected.active ? "Active" : "Paused"}
+                  </StatusBadge>
+                ) : (
+                  <StatusBadge tone="warning">Needs review</StatusBadge>
+                )}
               </div>
               {canManage && (
                 <Button
@@ -254,11 +261,14 @@ export function WebhookDeliveries({
             <div {...stylex.props(ui.mono, ui.wrap)}>
               {destination(selected)}
             </div>
-            <p {...stylex.props(ui.meta)}>
-              {selected.queryFilter
-                ? "Filter · " + selected.queryFilter
-                : "All events for this API"}
-            </p>
+            {rules ? (
+              <p {...stylex.props(ui.meta)}>{rules}</p>
+            ) : (
+              <InlineAlert
+                tone="warning"
+                message="This API or filter no longer matches new events. Review the history before replacing this subscription."
+              />
+            )}
           </div>
           <div {...stylex.props(ui.rowBetween)}>
             <h3 {...stylex.props(ui.heading)}>Delivery queue</h3>
@@ -391,7 +401,10 @@ export function WebhookDeliveries({
             <p {...stylex.props(ui.meta)}>Subscription {review.sub.id}</p>
             {review.sub.queryFilter && (
               <p {...stylex.props(ui.meta)}>
-                Filter · {review.sub.queryFilter}
+                {describeEvents(
+                  review.sub.tmfApiCode,
+                  review.sub.queryFilter,
+                ) ?? review.sub.queryFilter}
               </p>
             )}
             {error && <InlineAlert tone="error" message={error} />}

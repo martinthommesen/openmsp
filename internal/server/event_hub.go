@@ -15,8 +15,10 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
 	"github.com/martinthommesen/openmsp/gen/go/openmsp/v1/openmspv1connect"
+	"github.com/martinthommesen/openmsp/internal/hub"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
+	"github.com/martinthommesen/openmsp/schemas/webhooks"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -38,8 +40,11 @@ func (s *ControlPlaneServer) RegisterHubSubscription(ctx context.Context, req *c
 func (s *ControlPlaneServer) registerHubSubscription(ctx context.Context, scope tenantScope, input *v1.RegisterHubSubscriptionRequest) (*connect.Response[v1.RegisterHubSubscriptionResponse], error) {
 	caller, tenantID, sess := scope.caller, scope.tenant, scope.session
 	tmfCode := strings.ToUpper(strings.TrimSpace(input.TmfApiCode))
-	if !isSupportedHubTMFAPICode(tmfCode) {
+	if !webhooks.Publishes(tmfCode) {
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("unsupported tmf_api_code %q", input.TmfApiCode))
+	}
+	if _, err := hub.ParseFilter(tmfCode, input.QueryFilter); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	signingRef := strings.TrimSpace(input.HmacSecretRefUri)
 	if signingRef != "" && !validTenantSecretRef(tenantID, signingRef) {

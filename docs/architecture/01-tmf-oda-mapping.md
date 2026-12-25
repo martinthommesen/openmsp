@@ -8,7 +8,7 @@ OpenMSP models its core domain ontology on **TM Forum SID** while using fast typ
 
 When `controlPlane.tmfFacade.enabled=true` (the default), the control plane serves 11 resource families. Download the same OpenAPI 3.0.3 description in YAML (`/openapi/tmf/TMF621-v5.0.0.oas.yaml`) or JSON (`/openapi/tmf/TMF621-v5.0.0.oas.json`) from the running server. Substitute the specification code from the table. TMF634 and TMF651 are absent from discovery and the ODA Canvas component.
 
-Each resource supports list and item `GET` requests. Use the returned `href` for an individual resource. Subscription registration is available on the API’s sibling `/hub` path. See the [webhook operations guide](../operations/stateful-services.md#webhook-registration-boundary) for delivery, replay and removal.
+Each resource supports list and item `GET` requests. Use the returned `href` for an individual resource. Eight APIs [publish events](#webhook-events) through a sibling `/hub` path. See the [webhook operations guide](../operations/stateful-services.md#webhook-registration-boundary) for delivery, replay and removal.
 
 | API | Resource under the default `/tmf-api` base | Additional methods | Scope |
 | --- | --- | --- | --- |
@@ -88,16 +88,46 @@ Use `VerifyUsageStatementSignature` with the tenant and statement ID. Check both
 
 For existing clusters follow the [billing cutover](../operations/stateful-services.md#billing-cutover).
 
-### Additional TMF & ODA Architecture Notes
+### Webhook events
 
-1. **Dual CMDB Freshness (`connector_heartbeat_ttl` vs. `human_attested`)**:
-   - Discovered infrastructure uses short `connector_heartbeat_ttl` intervals (refreshed by recurring Temporal discovery schedules), whereas business-authored `CustomerFacingService`, `Agreement`, VIP `Party`, and non-IaC MSP assets use `human_attested` (default 90-day attestation window) so manual business topology never falsely trips outage-staleness gates.
-2. **Helm-Templated ODA Canvas `v1beta4` Component & Gating**:
-   - Rendered dynamically via `deploy/helm/openmsp/templates/oda-component.yaml` (and mirrored 1:1 in `deploy/oda-canvas/openmsp-oda-component.yaml`) **only** when both `global.odaCanvas.emitComponentCRD: true` and `controlPlane.tmfFacade.enabled: true`. Disabling `controlPlane.tmfFacade.enabled` suppresses the ODA `Component` manifest so the cluster never advertises an inactive TMF facade.
-   - Supports both `global.iam.mode: "bundled-zitadel"` (with `zitadel.deployInCluster: true`, or external OIDC issuer + JWKS when `false`) and `global.iam.mode: "external-oda-canvas"`.
-3. **Internal Contract Checks vs. Formal TM Forum Certification**:
-   - OpenMSP ships an automated internal Go TMF v5 contract and smoke test suite (`internal/server/tmf_ctk_conformance_test.go`) covering polymorphic `@type`/`@schemaLocation` metadata, RFC 6902/7396 PATCH validation, OpenAPI discovery parity across all 11 advertised ODA URLs, and `/hub` delivery checks.
-   - These automated repository tests are **internal engineering conformance checks** and do **not** represent formal independent **TM Forum Open API Certification (official CTK accreditation)**—especially for `TMF638`/`TMF639`, which intentionally operate as projection-backed read/discovery + event-hub surfaces rather than mutable CRUD stores.
+Use `POST` on the API’s `/hub` path to subscribe to events for one organization. The operation’s `x-openmsp-event-types` in OpenAPI lists the CloudEvents 1.0 types the API can send. TMF632, TMF633 and TMF669 have no publishers. Their resources remain available for reads.
+
+| Subscription | CloudEvents `type` | `data` |
+| --- | --- | --- |
+| TMF621, TMF641, TMF655, TMF656 | `io.openmsp.v1.work_item.upserted` | Current work item, routed by kind. |
+| Same four APIs | `io.openmsp.v1.sla.state_changed`, `io.openmsp.v1.sla.warned_75`, `io.openmsp.v1.sla.warned_90`, `io.openmsp.v1.sla.breached` | Timer snapshot for the identified item. Apply it to the timers only. |
+| TMF635 | `io.openmsp.v1.metering.usage_statement.generated` | Signed usage statement revision. |
+| TMF638, TMF639 | `io.openmsp.v1.topology.assertion` | Merged graph assertion. Customer-facing service subjects use TMF638. Resource and resource-facing service subjects use TMF639. |
+| TMF642 | `io.openmsp.v1.alarm.upserted`, `io.openmsp.v1.alarm.updated` | Reported alarm or a change to its state. |
+
+The event `subject` is the API code. `source` identifies the organization and API. The control plane excludes MSP-internal records. The `data` object uses the OpenMSP event schema. Use the corresponding REST resource to fetch the TMF representation.
+
+Register a receiver for alarm status changes whose data mentions `eu-west`. Include authorization and an `Idempotency-Key` with this request.
+
+```http
+POST /tmf-api/alarmManagement/v5/hub HTTP/1.1
+Content-Type: application/json
+
+{
+  "tenantId": "customer-a",
+  "callback": "https://events.example.net/alarms",
+  "query": "eventType=io.openmsp.v1.alarm.updated&contains=eu-west"
+}
+```
+
+In REST `query` or Connect `query_filter`, send a URL-encoded query string. The optional `eventType` matches the complete, case-sensitive envelope type. The optional `contains` searches the serialized JSON in `data`, ignoring case. Both must match when supplied. Encode literal `+` and `&` as `%2B` and `%26`. Omit both fields for all events from this API. Unknown types, unsupported parameters, repeated parameters and empty values are invalid.
+
+See [webhook operations](../operations/stateful-services.md#webhook-registration-boundary) before replacing, removing or replaying subscriptions.
+
+### ODA Canvas integration
+
+The [Helm template](../../deploy/helm/openmsp/templates/oda-component.yaml) renders the `v1beta4` Component when `global.odaCanvas.emitComponentCRD` and `controlPlane.tmfFacade.enabled` are both true. The [standalone manifest](../../deploy/oda-canvas/openmsp-oda-component.yaml) uses the default namespace and paths. Check the rendered component after changing either. The callback at `/ingest/v1/cloudevents` creates or correlates alarms. Use `TopologyService.IngestAssertions` for infrastructure changes.
+
+The chart supports `global.iam.mode` values `bundled-zitadel` and `external-oda-canvas`. In bundled mode, deploy Zitadel with `zitadel.deployInCluster=true` or configure an external issuer and JWKS.
+
+Connector discovery refreshes short `connector_heartbeat_ttl` intervals. Business-authored topology can use `human_attested`, which defaults to a 90-day attestation period.
+
+The [internal contract tests](../../internal/server/tmf_ctk_conformance_test.go) cover resource metadata, PATCH and discovery. [Publisher tests](../../internal/server/tmf_hub_test.go) check the event catalog against the standalone manifest. These checks do not establish formal TM Forum certification.
 
 ---
 

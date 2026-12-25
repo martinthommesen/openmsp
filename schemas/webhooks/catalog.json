@@ -1,0 +1,31 @@
+{
+  "apis": [
+    { "code": "TMF621", "name": "Trouble tickets", "topic": "work" },
+    { "code": "TMF635", "name": "Usage statements", "topic": "usage" },
+    { "code": "TMF638", "name": "Service inventory", "topic": "inventory" },
+    { "code": "TMF639", "name": "Resource inventory", "topic": "inventory" },
+    { "code": "TMF641", "name": "Service orders", "topic": "work" },
+    { "code": "TMF642", "name": "Alarms", "topic": "alarm" },
+    { "code": "TMF655", "name": "Changes", "topic": "work" },
+    { "code": "TMF656", "name": "Service problems", "topic": "work" }
+  ],
+  "events": {
+    "work": [
+      { "type": "io.openmsp.v1.work_item.upserted", "label": "Created or updated" },
+      { "type": "io.openmsp.v1.sla.state_changed", "label": "SLA timer changed" },
+      { "type": "io.openmsp.v1.sla.warned_75", "label": "SLA warning at 75%" },
+      { "type": "io.openmsp.v1.sla.warned_90", "label": "SLA warning at 90%" },
+      { "type": "io.openmsp.v1.sla.breached", "label": "SLA breached" }
+    ],
+    "usage": [
+      { "type": "io.openmsp.v1.metering.usage_statement.generated", "label": "Statement issued" }
+    ],
+    "inventory": [
+      { "type": "io.openmsp.v1.topology.assertion", "label": "Topology assertion recorded" }
+    ],
+    "alarm": [
+      { "type": "io.openmsp.v1.alarm.upserted", "label": "Alarm reported" },
+      { "type": "io.openmsp.v1.alarm.updated", "label": "Alarm state changed" }
+    ]
+  }
+}

@@ -913,7 +913,7 @@ func TestTMFv5ODADiscoveryServiceOrderingAndHubs(t *testing.T) {
 		"/tmf-api/serviceInventory/v5/hub",
 		"/tmf-api/resourceInventory/v5/hub",
 	} {
-		hResp, hRaw := doReq(http.MethodPost, hubPath, mspJWT, "", `{"tenantId":"`+id.DemoTenantFjordBankID+`","callback":"http://127.0.0.1:9999/webhook","query":"eventType=ServiceCreateEvent"}`)
+		hResp, hRaw := doReq(http.MethodPost, hubPath, mspJWT, "", `{"tenantId":"`+id.DemoTenantFjordBankID+`","callback":"http://127.0.0.1:9999/webhook","query":"eventType=io.openmsp.v1.topology.assertion"}`)
 		if hResp.StatusCode != http.StatusCreated {
 			t.Fatalf("POST %s expected 201, got %d: %s", hubPath, hResp.StatusCode, string(hRaw))
 		}

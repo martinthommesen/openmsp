@@ -692,6 +692,10 @@ export type HubSubscription = Message<"openmsp.v1.HubSubscription"> & {
   callbackUrl: string;
 
   /**
+   * URL-encoded query. "eventType" selects one exact CloudEvents type.
+   * "contains" matches text in the JSON data, ignoring case. Both must
+   * match if supplied. Omit both to receive all events for this API.
+   *
    * @generated from field: string query_filter = 5;
    */
   queryFilter: string;
@@ -786,6 +790,10 @@ export type RegisterHubSubscriptionRequest = Message<"openmsp.v1.RegisterHubSubs
   callbackUrl: string;
 
   /**
+   * URL-encoded query. "eventType" selects one exact CloudEvents type.
+   * "contains" matches text in the JSON data, ignoring case. Both must
+   * match if supplied. Omit both to receive all events for this API.
+   *
    * @generated from field: string query_filter = 5;
    */
   queryFilter: string;

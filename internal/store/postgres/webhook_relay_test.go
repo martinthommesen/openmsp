@@ -24,7 +24,7 @@ func TestWebhookExcludesRegistrationWatermark(t *testing.T) {
 	}
 	all := subscribe("TMF638", "", 0)
 	late := subscribe("TMF638", "", 500)
-	filtered := subscribe("TMF638", "type=topology&name=CHECKOUT", 500)
+	filtered := subscribe("TMF638", "eventType=io.openmsp.v1.topology.assertion&contains=CHECKOUT", 500)
 	resources := subscribe("TMF639", "", 0)
 	var receipts []WALReceipt
 	var ids []string
