@@ -1,0 +1,1147 @@
+[
+  {
+    "id": "w18-boolean-array-bounds-unique",
+    "description": "Typed boolean array with minItems, maxItems, and uniqueItems",
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "feature_flags"
+      ],
+      "properties": {
+        "feature_flags": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "feature_flags": [
+          true
+        ]
+      },
+      {
+        "feature_flags": [
+          true,
+          false
+        ]
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "feature_flags": [
+          "true",
+          "false"
+        ]
+      },
+      {
+        "feature_flags": [
+          true,
+          true
+        ]
+      },
+      {
+        "feature_flags": []
+      },
+      {
+        "feature_flags": [
+          true,
+          false,
+          true
+        ]
+      }
+    ]
+  },
+  {
+    "id": "w18-opaque-uri-and-https-url",
+    "description": "RFC 3986 opaque URIs (sid:, urn:) for format=uri and strict host HTTPS for format=https-url",
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resource_uri": {
+          "type": "string",
+          "format": "uri"
+        },
+        "endpoint_https": {
+          "type": "string",
+          "format": "https-url"
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "resource_uri": "sid:cfs:fjordbank:payments"
+      },
+      {
+        "resource_uri": "urn:example:123"
+      },
+      {
+        "resource_uri": "https://console.fjordbank.no/app"
+      },
+      {
+        "endpoint_https": "https://console.fjordbank.no/app"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "resource_uri": "not-a-uri"
+      },
+      {
+        "resource_uri": "sid:cfs:fjordbank payments"
+      },
+      {
+        "resource_uri": "https://"
+      },
+      {
+        "endpoint_https": "http://console.fjordbank.no/app"
+      },
+      {
+        "endpoint_https": "sid:cfs:fjordbank:payments"
+      }
+    ]
+  },
+  {
+    "id": "w18-unicode-codepoint-length",
+    "description": "Unicode code-point minLength/maxLength matching Go utf8.RuneCountInString",
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "emoji_tag"
+      ],
+      "properties": {
+        "emoji_tag": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 3
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "emoji_tag": "🚀🔥"
+      },
+      {
+        "emoji_tag": "🚀🔥⚡"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "emoji_tag": "🚀"
+      },
+      {
+        "emoji_tag": "🚀🔥⚡✨"
+      }
+    ]
+  },
+  {
+    "id": "w18-multi-pattern-and-oneof",
+    "description": "Multi-pattern conjunction and exclusive oneOf composition",
+    "schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "slug": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]+$",
+          "patterns": [
+            "^[a-z0-9-]+$",
+            "^fb-"
+          ]
+        },
+        "target_ref": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^http-"
+            },
+            {
+              "type": "string",
+              "pattern": "-internal$"
+            }
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "slug": "fb-payments",
+        "target_ref": "http-public"
+      },
+      {
+        "slug": "fb-ledger",
+        "target_ref": "grpc-internal"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "slug": "fb-UPPER"
+      },
+      {
+        "slug": "oslo-app"
+      },
+      {
+        "target_ref": "http-internal"
+      },
+      {
+        "target_ref": "grpc-public"
+      }
+    ]
+  },
+  {
+    "id": "k29-ref-sibling-logical-and",
+    "description": "Draft 2020-12 $ref + sibling keywords evaluated jointly (logical AND)",
+    "schema": {
+      "type": "object",
+      "$defs": {
+        "Plan": {
+          "type": "integer",
+          "maximum": 4
+        },
+        "Env": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "staging",
+            "prod"
+          ]
+        }
+      },
+      "properties": {
+        "cpu": {
+          "$ref": "#/$defs/Plan",
+          "maximum": 8
+        },
+        "env": {
+          "$ref": "#/$defs/Env",
+          "enum": [
+            "staging",
+            "prod",
+            "qa"
+          ]
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "cpu": 4,
+        "env": "staging"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "cpu": 6
+      },
+      {
+        "env": "dev"
+      },
+      {
+        "env": "qa"
+      }
+    ]
+  },
+  {
+    "id": "k12-named-root-ref",
+    "description": "Root $ref pointing to $defs object specification with required fields",
+    "schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$defs": {
+        "NamedSchema": {
+          "type": "object",
+          "required": [
+            "namespace_slug"
+          ],
+          "properties": {
+            "namespace_slug": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{3,32}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "$ref": "#/$defs/NamedSchema"
+    },
+    "validPayloads": [
+      {
+        "namespace_slug": "payments-prod"
+      }
+    ],
+    "invalidPayloads": [
+      {},
+      {
+        "namespace_slug": "payments-prod",
+        "rogue": true
+      }
+    ]
+  },
+  {
+    "id": "w18-unsupported-keyword-fail-closed",
+    "description": "Unsupported JSON Schema keywords fail closed before ordering",
+    "schema": {
+      "type": "object",
+      "patternProperties": {
+        "^x-": {
+          "type": "string"
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "preserve-extensions",
+    "schema": {
+      "type": "object",
+      "required": [
+        "ticket"
+      ]
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "ticket": "hr-34",
+        "also": {
+          "nested": [
+            1,
+            true,
+            null
+          ]
+        }
+      }
+    ],
+    "invalidPayloads": [
+      {},
+      {
+        "ticket": "   "
+      }
+    ]
+  },
+  {
+    "id": "preserve-declared-and-extra",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": "clear",
+        "region": "east",
+        "oauth_required": false,
+        "notes": null
+      }
+    ],
+    "invalidPayloads": []
+  },
+  {
+    "id": "optional-with-minimum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": "x"
+      },
+      {
+        "value": " "
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": ""
+      },
+      {
+        "value": null
+      }
+    ]
+  },
+  {
+    "id": "optional-boolean",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "boolean"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": true
+      },
+      {
+        "value": false
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": ""
+      },
+      {
+        "value": 0
+      },
+      {
+        "value": null
+      }
+    ]
+  },
+  {
+    "id": "optional-date",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string",
+          "format": "date"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": "0001-01-01"
+      },
+      {
+        "value": "2028-02-29"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": ""
+      },
+      {
+        "value": "2025-02-29"
+      }
+    ]
+  },
+  {
+    "id": "unicode-pattern",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string",
+          "pattern": "^.$"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": "😀"
+      },
+      {
+        "value": "x"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": ""
+      },
+      {
+        "value": "ab"
+      }
+    ]
+  },
+  {
+    "id": "mailbox",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string",
+          "format": "email"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": "billing+123@example.test"
+      },
+      {
+        "value": "ops.eu@infra.example"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": ""
+      },
+      {
+        "value": "staff@local"
+      },
+      {
+        "value": "Order <sales@example.test>"
+      },
+      {
+        "value": "ops..east@example.test"
+      },
+      {
+        "value": "o@-x.test"
+      },
+      {
+        "value": "o@a..test"
+      }
+    ]
+  },
+  {
+    "id": "https-host",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string",
+          "format": "https-url"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": "https://portal.example:8443"
+      },
+      {
+        "value": "https://[::1]"
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": "https://:90"
+      },
+      {
+        "value": "https://portal.example:65536"
+      },
+      {
+        "value": "https:///store"
+      }
+    ]
+  },
+  {
+    "id": "distinct-numbers",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": [
+          1,
+          2.25
+        ]
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": [
+          1,
+          1.0
+        ]
+      },
+      {
+        "value": [
+          1,
+          1.0
+        ]
+      },
+      {
+        "value": [
+          0,
+          -0.0
+        ]
+      }
+    ]
+  },
+  {
+    "id": "integer-values",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "integer"
+        }
+      }
+    },
+    "expectSchemaError": false,
+    "validPayloads": [
+      {
+        "value": 1.0
+      },
+      {
+        "value": 2
+      },
+      {
+        "value": 0
+      },
+      {
+        "value": -5.0
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "value": 0.01
+      },
+      {
+        "value": ""
+      },
+      {
+        "value": true
+      }
+    ]
+  },
+  {
+    "id": "type-empty",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": ""
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "invalid-length",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "maxLength": 1.5
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "string-bound",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "minimum": "4"
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "bad-max-items",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "array",
+          "maxItems": 0.1
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "bad-unique",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "array",
+          "uniqueItems": 0
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "bad-pattern",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "pattern": 3
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "bad-enum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "enum": "east"
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "empty-enum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "enum": []
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "nested-enum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "enum": [
+            {}
+          ]
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "empty-union",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "oneOf": []
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "missing-branch",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "anyOf": [
+            null
+          ]
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "null-const",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "const": null
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "null-items",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "array",
+          "items": null
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "null-length",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "minLength": null
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "wrong-patterns",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "patterns": [
+            false
+          ]
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "invalid-ref",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "$ref": 7
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "bad-title",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "title": []
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "bad-format",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "format": 0
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "mistyped-required",
+    "schema": {
+      "required": "slot"
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "mixed-required",
+    "schema": {
+      "required": [
+        "first",
+        false
+      ]
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "blank-required",
+    "schema": {
+      "required": [
+        ""
+      ]
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "duplicate-required",
+    "schema": {
+      "required": [
+        "same",
+        "same"
+      ]
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "malformed-allow",
+    "schema": {
+      "additionalProperties": "no"
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "empty-root-type",
+    "schema": {
+      "type": ""
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "null-prop",
+    "schema": {
+      "properties": {
+        "value": null
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "unsupported-case",
+    "schema": {
+      "properties": {
+        "value": {
+          "Minimum": 3
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-maximum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "maximum": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-minimum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "minimum": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-exclusiveMaximum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "exclusiveMaximum": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-exclusiveMinimum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "exclusiveMinimum": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-const",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "const": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-enum",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "enum": [
+            9007199254740992
+          ]
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-default",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "default": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-maxItems",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "maxItems": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "large-maxLength",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "large": {
+          "maxLength": 9007199254740992
+        }
+      }
+    },
+    "expectSchemaError": true,
+    "validPayloads": [],
+    "invalidPayloads": []
+  },
+  {
+    "id": "unique-objects-by-value",
+    "schema": {
+      "properties": {
+        "items": {
+          "type": "array",
+          "uniqueItems": true
+        }
+      }
+    },
+    "validPayloads": [
+      {
+        "items": [
+          {
+            "a": 1,
+            "b": [
+              true,
+              2
+            ]
+          },
+          {
+            "b": [
+              true,
+              "2"
+            ],
+            "a": 1
+          }
+        ]
+      }
+    ],
+    "invalidPayloads": [
+      {
+        "items": [
+          {
+            "a": 1,
+            "b": [
+              true,
+              2
+            ]
+          },
+          {
+            "b": [
+              true,
+              2
+            ],
+            "a": 1
+          }
+        ]
+      }
+    ]
+  }
+]

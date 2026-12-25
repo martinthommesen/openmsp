@@ -1,3 +1,7 @@
+import {
+  parseBlueprintPayload,
+  stringifyBlueprintPayload,
+} from "@openmsp/blueprint-sdk"
 import { create } from "@bufbuild/protobuf"
 import {
   ConnectorHttpTransportConfig,
@@ -61,6 +65,28 @@ function webhook(run: OrderRun, endpoint: string, token: string): SendOrder {
         : state.item?.serviceCharacteristicsJson
       if (!raw?.trim())
         return yield* Effect.fail(invalid("Missing order characteristics."))
+      const requestBody = yield* Effect.try({
+        try: () =>
+          stringifyBlueprintPayload({
+            operation_id: operation,
+            action,
+            tenant_id: tenantId,
+            work_item_id: workItemId,
+            item_code: item.itemCode,
+            blueprint_id: item.blueprintId,
+            target_cfs_uri: item.targetCfsUri,
+            characteristics: parseBlueprintPayload(raw),
+            ...(grant
+              ? {
+                  requester_pseudonym_id: grant.requesterPseudonymId,
+                  expires_at: grant.expiresAt,
+                }
+              : {}),
+            ...(originalReference ? { reference: originalReference } : {}),
+            ...(compensate ? { reverses: state.operationId + "-apply" } : {}),
+          }),
+        catch: () => invalid("Invalid order characteristics."),
+      })
       const response = yield* safeConnectorFetch({
         url: endpoint,
         plane: "CONTROL_PLANE",
@@ -76,24 +102,7 @@ function webhook(run: OrderRun, endpoint: string, token: string): SendOrder {
           Authorization: "Bearer " + token,
           "X-OpenMSP-Idempotency-Key": operation,
         },
-        body: JSON.stringify({
-          operation_id: operation,
-          action,
-          tenant_id: tenantId,
-          work_item_id: workItemId,
-          item_code: item.itemCode,
-          blueprint_id: item.blueprintId,
-          target_cfs_uri: item.targetCfsUri,
-          characteristics: parsePropertiesRecord(raw),
-          ...(grant
-            ? {
-                requester_pseudonym_id: grant.requesterPseudonymId,
-                expires_at: grant.expiresAt,
-              }
-            : {}),
-          ...(originalReference ? { reference: originalReference } : {}),
-          ...(compensate ? { reverses: state.operationId + "-apply" } : {}),
-        }),
+        body: requestBody,
       })
       const body = parsePropertiesRecord(response.bodyText)
       if (body["operation_id"] !== operation)

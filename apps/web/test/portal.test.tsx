@@ -40,7 +40,10 @@ afterEach(cleanupTestSession)
 const tenant = DEMO_IDS.tenantFjordBank
 const mail = { sidUri: "sid:cfs:mail", displayName: "Business mail" }
 const chat = { sidUri: "sid:cfs:chat", displayName: "Chat" }
-async function portal() {
+async function portal(
+  extra: Record<string, unknown> = {},
+  required: string[] = [],
+) {
   const requests: CreateWorkItemRequest[] = []
   const data = {
     services: [mail, chat],
@@ -72,7 +75,9 @@ async function portal() {
             kind: BlueprintKind.CATALOG_SPEC,
             jsonSchema: JSON.stringify({
               type: "object",
+              required,
               properties: {
+                ...extra,
                 namespace_slug: { type: "string", title: "Namespace slug" },
               },
             }),
@@ -337,4 +342,62 @@ it("confirms the final client vote after the live queue removes its last proposa
   expect(host.querySelector("dialog[open]")).toBeNull()
   expect(document.activeElement).not.toBe(document.body)
   expect(document.activeElement?.textContent).toContain("Approval complete")
+})
+
+it("keeps integer digits and selected types when sending a catalog order", async () => {
+  const { press, host, requests, input, select } = await portal(
+    {
+      quota: {
+        title: "Allocation ID",
+        type: "integer",
+        description: "Use the whole number on your reservation.",
+      },
+      hours: { title: "Duration", type: "integer", minimum: 1 },
+      mode: { title: "Billing mode", enum: [1, "1", false] },
+      notify: { title: "Send notifications", type: "boolean" },
+      codes: {
+        title: "Plan codes",
+        type: "array",
+        items: { enum: [0, "0", true] },
+        uniqueItems: true,
+      },
+      renew: { title: "Renew", type: "boolean" },
+    },
+    ["quota", "mode", "notify"],
+  )
+  const id = input("Allocation ID")
+  expect(id.hasAttribute("inputmode")).toBe(false)
+  const hint = () =>
+    id
+      .getAttribute("aria-describedby")
+      ?.split(" ")
+      .map((name) => document.getElementById(name)?.textContent)
+  expect(hint()).toEqual(["Use the whole number on your reservation."])
+  expect(input("Duration").getAttribute("inputmode")).toEqual("numeric")
+  await act(async () => {
+    setControlValue(id, "9223372036854775808")
+  })
+  await press("Place order")
+  await waitFor(() => expect(id.getAttribute("aria-invalid")).toBe("true"))
+  expect(document.activeElement).toBe(id)
+  expect(requests).toEqual([])
+  expect(hint()?.[1]).toContain("64-bit")
+  await act(async () => {
+    setControlValue(id, "9007199254740993")
+    setControlValue(select("Billing mode"), "1")
+    setControlValue(select("Send notifications"), "false")
+    host.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click()
+  })
+  await waitFor(() => expect(id.getAttribute("aria-invalid")).toBe("false"))
+  await press("Place order")
+  await waitForText(host, "Reply lost")
+  expect(hint()).toEqual(["Use the whole number on your reservation."])
+  expect(requests).toHaveLength(1)
+  const payload = requests[0]!.orderItems[0]!.serviceCharacteristicsJson
+  expect(payload).toBe(requests[0]!.customFieldsJson)
+  expect(payload).toContain('"quota":9007199254740993')
+  expect(payload).toContain('"mode":1')
+  expect(payload).toContain('"notify":false')
+  expect(payload).toContain('"codes":[0]')
+  expect(payload).not.toContain("renew")
 })

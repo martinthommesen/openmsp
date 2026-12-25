@@ -1,14 +1,11 @@
 import {
   BlueprintSchemaUnsupportedError,
-  coerceBlueprintFieldValue,
   countUnicodeCodePoints,
-  type NormalizedBlueprintPropertySpec,
-  type NormalizedBlueprintSchema,
+  type NormalizedBlueprintPropertySpec as BlueprintPropertySpec,
   parseAndNormalizeBlueprintSchema,
   validateBlueprintPayload,
-  validateBlueprintPropertyValue,
 } from "@openmsp/blueprint-sdk"
-import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
+import { Button, InlineAlert } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import { useForm } from "@tanstack/react-form"
@@ -22,251 +19,17 @@ import React, {
 } from "react"
 
 import { ui } from "./workspace.styles"
-export type BlueprintPropertySpec = NormalizedBlueprintPropertySpec
-export type ParsedBlueprintJsonSchema = NormalizedBlueprintSchema
-
-export interface ParsedBlueprintFormSection {
-  readonly title: string
-  readonly fields: ReadonlyArray<string>
-}
-
-const decodeRawLayoutSections = (
-  raw: unknown,
-): ReadonlyArray<ParsedBlueprintFormSection> | null => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return null
-  }
-  const sectionsRaw = (raw as Record<string, unknown>)["sections"]
-  if (!Array.isArray(sectionsRaw) || sectionsRaw.length === 0) {
-    return null
-  }
-  const out: Array<ParsedBlueprintFormSection> = []
-  for (const item of sectionsRaw) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) {
-      return null
-    }
-    const sec = item as Record<string, unknown>
-    if (typeof sec["title"] !== "string" || !Array.isArray(sec["fields"])) {
-      return null
-    }
-    if (!sec["fields"].every((f) => typeof f === "string")) {
-      return null
-    }
-    out.push({
-      title: sec["title"],
-      fields: sec["fields"] as Array<string>,
-    })
-  }
-  return out
-}
-
-/**
- * Parses and normalizes Blueprint JSON Schema using `@openmsp/blueprint-sdk`
- * (fail-closed on unsupported keywords, logical-AND `$ref` + siblings, W18 parity).
- */
-export const parseBlueprintJsonSchema = (
-  rawJson: string,
-): ParsedBlueprintJsonSchema => parseAndNormalizeBlueprintSchema(rawJson)
-
-export const parseBlueprintLayoutSections = (
-  rawLayoutJson: string,
-  schema: ParsedBlueprintJsonSchema,
-): ReadonlyArray<ParsedBlueprintFormSection> => {
-  const allKeys = Array.from(schema.properties.keys())
-  if (rawLayoutJson && rawLayoutJson.trim() !== "") {
-    try {
-      const parsed: unknown = JSON.parse(rawLayoutJson)
-      const decodedSections = decodeRawLayoutSections(parsed)
-      if (decodedSections && decodedSections.length > 0) {
-        const covered = new Set<string>()
-        const sections: Array<ParsedBlueprintFormSection> = []
-        for (const sec of decodedSections) {
-          const validFields = sec.fields.filter((f) => {
-            if (covered.has(f) || !schema.properties.has(f)) return false
-            covered.add(f)
-            return true
-          })
-          if (validFields.length > 0) {
-            sections.push({ title: sec.title, fields: validFields })
-          }
-        }
-        const leftover = allKeys.filter((k) => !covered.has(k))
-        if (leftover.length > 0) {
-          sections.push({ title: "Additional Parameters", fields: leftover })
-        }
-        if (sections.length > 0) return sections
-      }
-    } catch {
-      // Fall back to default flat section
-    }
-  }
-  return allKeys.length > 0 ? [{ title: "Parameters", fields: allKeys }] : []
-}
-
-const humanizeFieldKey = (key: string): string =>
-  key.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
-
-const getUnionBranches = (
-  spec: NormalizedBlueprintPropertySpec,
-): ReadonlyArray<NormalizedBlueprintPropertySpec> =>
-  spec.oneOf && spec.oneOf.length > 0
-    ? spec.oneOf
-    : spec.anyOf && spec.anyOf.length > 0
-      ? spec.anyOf
-      : []
-
-const resolveBranchScalarType = (
-  br: NormalizedBlueprintPropertySpec,
-): "string" | "integer" | "number" | "boolean" | "array" => {
-  if (br.type) return br.type
-  if (typeof br.const === "boolean") return "boolean"
-  if (typeof br.const === "number") {
-    return Number.isInteger(br.const) ? "integer" : "number"
-  }
-  if (
-    br.minimum !== undefined ||
-    br.maximum !== undefined ||
-    br.exclusiveMinimum !== undefined ||
-    br.exclusiveMaximum !== undefined
-  ) {
-    return "number"
-  }
-  if (br.items || br.minItems !== undefined || br.maxItems !== undefined) {
-    return "array"
-  }
-  return "string"
-}
-
-const hasMixedUnionBranchTypes = (
-  spec: NormalizedBlueprintPropertySpec,
-): boolean => {
-  const branches = getUnionBranches(spec)
-  if (branches.length < 2) return false
-  const types = new Set(branches.map(resolveBranchScalarType))
-  return types.size > 1
-}
-
-const inferEffectiveControlSpec = (
-  spec: NormalizedBlueprintPropertySpec,
-  selectedBranchIdx?: number,
-): NormalizedBlueprintPropertySpec => {
-  const branches = getUnionBranches(spec)
-  if (branches.length > 0 && hasMixedUnionBranchTypes(spec)) {
-    const idx = Math.max(
-      0,
-      Math.min(branches.length - 1, selectedBranchIdx ?? 0),
-    )
-    return branches[idx]!
-  }
-  if (!spec.type && branches.length > 0) {
-    return {
-      ...spec,
-      type: resolveBranchScalarType(branches[0]!),
-    }
-  }
-  return spec
-}
-
-const isOptionalEmptyRawValue = (
-  spec: NormalizedBlueprintPropertySpec,
-  rawValue: unknown,
-): boolean => {
-  if (rawValue === undefined || rawValue === null) return true
-  if (spec.type === "boolean") return false
-  if (spec.type === "array") {
-    if (Array.isArray(rawValue)) return rawValue.length === 0
-    if (typeof rawValue === "string") return rawValue.trim() === ""
-    return false
-  }
-  if (typeof rawValue === "string") return rawValue.trim() === ""
-  return false
-}
-
-// Use the same coercion and error labels for blur, edits and submission.
-function readField(
-  key: string,
-  spec: BlueprintPropertySpec,
-  required: boolean,
-  raw: unknown,
-  branch?: number,
-): { error: string | null; value?: unknown } {
-  if (!required && isOptionalEmptyRawValue(spec, raw)) return { error: null }
-  const label = spec.title || humanizeFieldKey(key)
-  const control = inferEffectiveControlSpec(spec, branch)
-  const parsed = coerceBlueprintFieldValue(control, raw)
-  if (!parsed.ok) return { error: parsed.error }
-  const error = validateBlueprintPropertyValue(
-    label,
-    spec,
-    required,
-    parsed.value,
-  )
-  if (error && required && (raw === undefined || raw === null || raw === ""))
-    return {
-      error: control.enum ? "Choose an option." : label + " is required.",
-    }
-  return { error, value: parsed.value }
-}
-
-const formatInitialBranchIndex = (
-  spec: NormalizedBlueprintPropertySpec,
-  val: unknown,
-): number => {
-  const branches = getUnionBranches(spec)
-  if (branches.length < 2 || val === undefined) return 0
-  const idx = branches.findIndex(
-    (br) => validateBlueprintPropertyValue("", br, false, val) === null,
-  )
-  return idx >= 0 ? idx : 0
-}
-
-// TanStack Form interprets dots and brackets as paths. Address controls by
-// their schema position and restore each literal name at the API boundary.
-function buildInitialValues(
-  schema: ParsedBlueprintJsonSchema,
-  prefilled?: Record<string, unknown>,
-) {
-  const values: Record<string, unknown> = {}
-  const names = new Map<string, string>()
-  const branchIndices: Record<string, number> = Object.create(null)
-  for (const [key, spec] of schema.properties) {
-    const name = "value" + names.size
-    names.set(key, name)
-    const supplied =
-      prefilled && Object.hasOwn(prefilled, key) ? prefilled[key] : undefined
-    const initial = spec.const ?? supplied ?? spec.default
-    const branch = hasMixedUnionBranchTypes(spec)
-      ? formatInitialBranchIndex(spec, initial)
-      : 0
-    branchIndices[key] = branch
-    const control = inferEffectiveControlSpec(spec, branch)
-    if (initial !== undefined) {
-      values[name] =
-        control.type === "array" &&
-        !control.items?.enum &&
-        Array.isArray(initial)
-          ? initial.map(String).join(", ")
-          : initial
-    } else if (control.type === "boolean") values[name] = false
-    else if (control.type === "array" && control.items?.enum) values[name] = []
-    else values[name] = ""
-  }
-  return { values, branchIndices, names }
-}
-
-const describeBranchOption = (
-  br: NormalizedBlueprintPropertySpec,
-  idx: number,
-): string => {
-  if (br.title) return br.title
-  const t = resolveBranchScalarType(br)
-  if (br.format) return `${t} (${br.format})`
-  if (br.pattern) return `${t} (${br.pattern})`
-  if (br.minimum !== undefined || br.maximum !== undefined) {
-    return `${t} (${br.minimum ?? ""}..${br.maximum ?? ""})`
-  }
-  return `Option ${idx + 1} (${t})`
-}
+import {
+  humanizeFieldKey,
+  getUnionBranches,
+  scalarChoices,
+  hasMixedUnionBranchTypes,
+  inferEffectiveControlSpec,
+  readField,
+  buildInitialValues,
+  describeBranchOption,
+  parseBlueprintLayoutSections,
+} from "./blueprint_controls"
 
 const styles = stylex.create({
   form: {
@@ -275,47 +38,59 @@ const styles = stylex.create({
     gap: "0.875rem",
   },
   fieldset: {
+    minInlineSize: 0,
     margin: 0,
-    padding: "0.75rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgCanvas,
+    padding: 0,
+    borderWidth: 0,
     display: "flex",
     flexDirection: "column",
-    gap: "0.625rem",
+    gap: "0.375rem",
   },
   legend: {
-    paddingInline: "0.375rem",
-    fontSize: "0.78125rem",
+    maxInlineSize: "100%",
+    overflowWrap: "anywhere",
+    padding: 0,
+    fontSize: "0.875rem",
     fontWeight: 650,
     color: tokens.textPrimary,
   },
   fieldGrid: {
+    marginTop: "0.625rem",
     display: "grid",
-    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 12rem), 1fr))",
-    gap: "0.625rem",
-    alignItems: "start",
+    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr))",
+    columnGap: "1rem",
+    rowGap: "0.625rem",
   },
   fieldStack: {
     minInlineSize: 0,
     overflowWrap: "anywhere",
+    display: "grid",
+    gridTemplateRows: "subgrid",
+    gridRow: "span 2",
+    rowGap: "0.25rem",
+  },
+  fieldBody: {
+    minInlineSize: 0,
     display: "flex",
     flexDirection: "column",
+    justifyContent: "flex-end",
     gap: "0.25rem",
   },
-  fieldStackWide: {
-    gridColumn: "1 / -1",
-  },
+  fieldStackWide: { gridColumn: "1 / -1" },
   label: {
     display: "flex",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: "0.375rem",
-    fontSize: "0.75rem",
+    fontSize: "0.8125rem",
     fontWeight: 550,
+    color: tokens.textPrimary,
+  },
+  optional: {
     color: tokens.textSecondary,
+    fontSize: "0.75rem",
+    fontWeight: 400,
   },
   inputInvalid: {
     borderColor: tokens.criticalText,
@@ -324,7 +99,7 @@ const styles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     gap: "0.5rem",
-    minHeight: "2rem",
+    minHeight: "2.25rem",
     fontSize: "0.8125rem",
     color: tokens.textPrimary,
     cursor: "pointer",
@@ -335,13 +110,18 @@ const styles = stylex.create({
     gap: "0.625rem",
   },
   innerGroupFieldset: {
+    minInlineSize: 0,
     margin: 0,
-    padding: "0.375rem 0.5rem",
-    borderRadius: tokens.radiusSm,
-    borderWidth: "1px",
-    borderStyle: "solid",
-    borderColor: tokens.borderDefault,
-    backgroundColor: tokens.bgSurface,
+    padding: 0,
+    borderWidth: 0,
+  },
+  groupLabel: {
+    maxInlineSize: "100%",
+    padding: 0,
+    overflowWrap: "anywhere",
+    fontSize: "0.8125rem",
+    fontWeight: 550,
+    color: tokens.textPrimary,
   },
   errorMsg: {
     margin: 0,
@@ -362,6 +142,198 @@ const isIdentifierField = (key: string, spec: BlueprintPropertySpec): boolean =>
   key.includes("id") ||
   key.includes("code") ||
   key.includes("center")
+
+function choiceLabel(value: unknown, choices: readonly unknown[]) {
+  if (typeof value === "boolean")
+    return choices.some((other) => typeof other !== "boolean")
+      ? String(value)
+      : value
+        ? "Yes"
+        : "No"
+  if (value === "") return "Empty text"
+  if (
+    typeof value === "string" &&
+    choices.some((other) => typeof other !== "string")
+  )
+    return JSON.stringify(value)
+  return String(value)
+}
+
+type BlueprintInputProps = {
+  control: BlueprintPropertySpec
+  id: string
+  fieldKey: string
+  label: string
+  required: boolean
+  error?: string
+  value: unknown
+  wide: boolean
+  description?: string
+  focusTarget: (element: HTMLElement | null) => void
+  change: (value: unknown) => void
+  blur: () => void
+}
+
+function BlueprintInput({
+  control,
+  id,
+  fieldKey,
+  label,
+  required,
+  error,
+  value,
+  wide,
+  description,
+  focusTarget,
+  change,
+  blur,
+}: BlueprintInputProps) {
+  const options = scalarChoices(control)
+  const items = control.items?.enum
+  const numeric = control.type === "integer" || control.type === "number"
+  const isArray = control.type === "array"
+  // Mobile numeric keyboards can omit the minus key.
+  const unsigned =
+    (control.minimum ?? -1) >= 0 || (control.exclusiveMinimum ?? -1) >= 0
+  const inputHint =
+    isArray && !items
+      ? control.items?.type === "boolean"
+        ? "Separate true and false values with commas."
+        : "Separate values with commas."
+      : control.type === "integer" && !description?.trim() && !options
+        ? "Enter a whole number."
+        : ""
+  const hint = [description?.trim(), inputHint].filter(Boolean).join(" ")
+  const hintId = id + "-hint"
+  const errorId = id + "-error"
+  const feedback = {
+    "aria-invalid": Boolean(error),
+    "aria-describedby":
+      [hint ? hintId : null, error ? errorId : null]
+        .filter(Boolean)
+        .join(" ") || undefined,
+  }
+  const help = hint ? (
+    <p id={hintId} {...stylex.props(ui.meta)}>
+      {hint}
+    </p>
+  ) : null
+  const invalid = Boolean(error) && styles.inputInvalid
+  const fieldProps = {
+    ...feedback,
+    id,
+    required,
+    onBlur: blur,
+    ref: focusTarget,
+    ...stylex.props(ui.field, ui.full, invalid),
+  }
+  if (isArray && items) {
+    const selected: unknown[] = Array.isArray(value) ? value : []
+    return (
+      <fieldset
+        {...stylex.props(styles.innerGroupFieldset)}
+        aria-describedby={feedback["aria-describedby"]}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) blur()
+        }}
+      >
+        <legend {...stylex.props(styles.groupLabel)}>
+          {label}
+          {!required ? " (optional)" : ""}
+        </legend>
+        {help}
+        <div {...stylex.props(styles.checkboxGroup)}>
+          {items.map((item, index) => (
+            <label key={index} {...stylex.props(styles.checkboxRow)}>
+              <input
+                ref={index === 0 ? focusTarget : undefined}
+                type="checkbox"
+                checked={selected.includes(item)}
+                {...feedback}
+                onChange={(e) =>
+                  change(
+                    e.target.checked
+                      ? [...selected, item]
+                      : selected.filter((x) => x !== item),
+                  )
+                }
+              />
+              <span>{choiceLabel(item, items)}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+    )
+  }
+
+  const technical = numeric || isIdentifierField(fieldKey, control)
+  const textProps = {
+    ...fieldProps,
+    value: Array.isArray(value)
+      ? value.map(String).join(", ")
+      : String(value ?? ""),
+    onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) =>
+      change(e.target.value),
+    autoCorrect: technical ? "off" : undefined,
+    autoCapitalize: technical ? "none" : undefined,
+    spellCheck: technical ? false : undefined,
+  }
+
+  return (
+    <>
+      <label htmlFor={id} {...stylex.props(styles.label)}>
+        <span>{label}</span>
+        {!required ? (
+          <span {...stylex.props(styles.optional)}>Optional</span>
+        ) : null}
+        {control.maxLength !== undefined &&
+        typeof value === "string" &&
+        value.length > 0 ? (
+          <span>
+            {countUnicodeCodePoints(value)}/{control.maxLength}
+          </span>
+        ) : null}
+      </label>
+      {help}
+      {options ? (
+        <select
+          {...fieldProps}
+          value={options.includes(value) ? JSON.stringify(value) : ""}
+          onChange={(e) => change(options[e.currentTarget.selectedIndex - 1])}
+        >
+          <option value="" disabled={required}>
+            {required ? "Choose an option" : "Not specified"}
+          </option>
+          {options.map((item, index) => (
+            <option key={index} value={JSON.stringify(item)}>
+              {choiceLabel(item, options)}
+            </option>
+          ))}
+        </select>
+      ) : wide ? (
+        <textarea
+          {...textProps}
+          rows={3}
+          {...stylex.props(ui.field, ui.textarea, invalid)}
+        />
+      ) : (
+        <input
+          {...textProps}
+          type="text"
+          inputMode={
+            unsigned && control.type === "integer"
+              ? "numeric"
+              : unsigned && numeric
+                ? "decimal"
+                : control.format === "email"
+                  ? "email"
+                  : undefined
+          }
+        />
+      )}
+    </>
+  )
+}
 
 export function DynamicBlueprintForm(props: {
   readonly blueprintKey: string
@@ -392,7 +364,7 @@ export function DynamicBlueprintForm(props: {
 
   const parsedSchemaResult = useMemo(() => {
     try {
-      const schema = parseBlueprintJsonSchema(props.jsonSchema)
+      const schema = parseAndNormalizeBlueprintSchema(props.jsonSchema)
       const sections = parseBlueprintLayoutSections(
         props.uiFormLayoutJson ?? "",
         schema,
@@ -496,7 +468,7 @@ export function DynamicBlueprintForm(props: {
     return (
       <InlineAlert
         tone="error"
-        message={`Unsupported or Invalid Blueprint JSON Schema: ${parsedSchemaResult.errorMessage}${keywordSuffix}`}
+        message={`Cannot display this form. ${parsedSchemaResult.errorMessage}${keywordSuffix}`}
       />
     )
   }
@@ -569,7 +541,6 @@ export function DynamicBlueprintForm(props: {
               const name = initialBundle.names.get(fieldKey)!
               const controlId = `${baseId}-${name}`
               const branchSelectId = `${controlId}-branch`
-              const descId = `${controlId}-hint`
               const errorId = `${controlId}-error`
               const labelText = spec.title ?? humanizeFieldKey(fieldKey)
               const activeError = fieldErrors.get(fieldKey)
@@ -581,355 +552,96 @@ export function DynamicBlueprintForm(props: {
                 activeBranchIdx,
               )
 
-              const hasDesc = Boolean(
-                spec.description && spec.description.trim() !== "",
-              )
-              const describedByIds =
-                [hasDesc ? descId : null, activeError ? errorId : null]
-                  .filter(Boolean)
-                  .join(" ") || undefined
               const isWide =
                 controlSpec.type === "string" &&
                 (controlSpec.maxLength ?? spec.maxLength ?? 0) >= 120 &&
                 !spec.enum
-              const technicalField = isIdentifierField(fieldKey, controlSpec)
-              const stringEnumOptions = (spec.enum ?? controlSpec.enum)?.map(
-                String,
-              )
-              const arrayItemEnumOptions = controlSpec.items?.enum?.map(String)
-              const isBooleanArray =
-                controlSpec.type === "array" &&
-                controlSpec.items?.type === "boolean"
-
               return (
                 <form.Field key={fieldKey} name={name}>
                   {(field) => (
                     <div
                       {...stylex.props(
                         styles.fieldStack,
-                        isWide && styles.fieldStackWide,
+                        (isWide ||
+                          (controlSpec.type === "array" &&
+                            !controlSpec.items?.enum)) &&
+                          styles.fieldStackWide,
                       )}
                     >
-                      {mixedUnion ? (
-                        <label
-                          htmlFor={branchSelectId}
-                          {...stylex.props(styles.label)}
-                        >
-                          <span>{labelText} Variant</span>
-                          <select
-                            id={branchSelectId}
-                            value={String(activeBranchIdx)}
-                            onChange={(e) => {
-                              const nextIdx = Number(e.target.value)
-                              setBranchSelectionByField((prev) => ({
-                                ...prev,
-                                [fieldKey]: nextIdx,
-                              }))
-                              const nextBranch = unionBranches[nextIdx]
-                              const nextType = nextBranch
-                                ? resolveBranchScalarType(nextBranch)
-                                : "string"
-                              const nextVal =
-                                nextType === "boolean" ? false : ""
-                              field.handleChange(nextVal)
-                              checkCorrection(fieldKey, spec, nextVal, nextIdx)
-                            }}
-                            {...stylex.props(ui.field, ui.full)}
-                          >
-                            {unionBranches.map((br, idx) => (
-                              <option key={idx} value={String(idx)}>
-                                {describeBranchOption(br, idx)}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      ) : null}
-
-                      {controlSpec.type === "boolean" ? (
-                        <>
+                      <div {...stylex.props(styles.fieldBody)}>
+                        {mixedUnion ? (
                           <label
-                            htmlFor={controlId}
-                            {...stylex.props(styles.checkboxRow)}
+                            htmlFor={branchSelectId}
+                            {...stylex.props(styles.label)}
                           >
-                            <input
-                              ref={(el) => {
-                                if (el) controlRefs.current.set(fieldKey, el)
-                              }}
-                              id={controlId}
-                              type="checkbox"
-                              checked={
-                                field.state.value === true ||
-                                field.state.value === "true"
-                              }
-                              aria-invalid={activeError ? "true" : "false"}
-                              aria-describedby={describedByIds}
+                            <span>{labelText} Variant</span>
+                            <select
+                              id={branchSelectId}
+                              value={String(activeBranchIdx)}
                               onChange={(e) => {
-                                field.handleChange(e.target.checked)
+                                const nextIdx = Number(e.target.value)
+                                setBranchSelectionByField((prev) => ({
+                                  ...prev,
+                                  [fieldKey]: nextIdx,
+                                }))
+                                const nextBranch = unionBranches[nextIdx]
+                                const nextVal =
+                                  nextBranch?.const ??
+                                  nextBranch?.default ??
+                                  (nextBranch && scalarChoices(nextBranch)
+                                    ? undefined
+                                    : "")
+                                field.handleChange(nextVal)
                                 checkCorrection(
                                   fieldKey,
                                   spec,
-                                  e.target.checked,
+                                  nextVal,
+                                  nextIdx,
                                 )
                               }}
-                              onBlur={() =>
-                                validateField(fieldKey, spec, field.state.value)
-                              }
-                            />
-                            <span>
-                              {labelText}
-                              {!isReq ? " (optional)" : ""}
-                            </span>
-                          </label>
-                          {hasDesc ? (
-                            <p id={descId} {...stylex.props(ui.meta)}>
-                              {spec.description}
-                            </p>
-                          ) : null}
-                        </>
-                      ) : controlSpec.type === "array" &&
-                        arrayItemEnumOptions ? (
-                        <fieldset
-                          {...stylex.props(styles.innerGroupFieldset)}
-                          aria-describedby={describedByIds}
-                        >
-                          <legend {...stylex.props(styles.legend)}>
-                            {labelText}
-                            {!isReq ? " (Optional)" : ""}
-                          </legend>
-                          {hasDesc ? (
-                            <p id={descId} {...stylex.props(ui.meta)}>
-                              {spec.description}
-                            </p>
-                          ) : null}
-                          <div {...stylex.props(styles.checkboxGroup)}>
-                            {arrayItemEnumOptions.map((opt, optIdx) => {
-                              const currentArr = Array.isArray(
-                                field.state.value,
-                              )
-                                ? (field.state.value as Array<string>).map(
-                                    String,
-                                  )
-                                : []
-                              const checked = currentArr.includes(opt)
-                              return (
-                                <label
-                                  key={opt}
-                                  {...stylex.props(styles.checkboxRow)}
-                                >
-                                  <input
-                                    ref={(el) => {
-                                      if (optIdx === 0 && el) {
-                                        controlRefs.current.set(fieldKey, el)
-                                      }
-                                    }}
-                                    type="checkbox"
-                                    checked={checked}
-                                    aria-invalid={Boolean(activeError)}
-                                    aria-describedby={describedByIds}
-                                    onChange={(e) => {
-                                      const next = e.target.checked
-                                        ? [...currentArr, opt]
-                                        : currentArr.filter((x) => x !== opt)
-                                      field.handleChange(next)
-                                      checkCorrection(fieldKey, spec, next)
-                                    }}
-                                    onBlur={() =>
-                                      validateField(
-                                        fieldKey,
-                                        spec,
-                                        field.state.value,
-                                      )
-                                    }
-                                  />
-                                  <span>{opt}</span>
-                                </label>
-                              )
-                            })}
-                          </div>
-                        </fieldset>
-                      ) : (
-                        <>
-                          <label
-                            htmlFor={controlId}
-                            {...stylex.props(styles.label)}
-                          >
-                            <span>{labelText}</span>
-                            {!isReq ? (
-                              <StatusBadge tone="neutral">Optional</StatusBadge>
-                            ) : controlSpec.maxLength !== undefined &&
-                              typeof field.state.value === "string" &&
-                              field.state.value.length > 0 ? (
-                              <span>
-                                {countUnicodeCodePoints(field.state.value)}/
-                                {controlSpec.maxLength}
-                              </span>
-                            ) : null}
-                          </label>
-
-                          {hasDesc ? (
-                            <p id={descId} {...stylex.props(ui.meta)}>
-                              {spec.description}
-                            </p>
-                          ) : null}
-
-                          {controlSpec.type === "array" ? (
-                            <input
-                              ref={(el) => {
-                                if (el) controlRefs.current.set(fieldKey, el)
-                              }}
-                              id={controlId}
-                              required={isReq}
-                              type="text"
-                              placeholder={
-                                isBooleanArray
-                                  ? "Comma-separated true/false values (for example true, false)"
-                                  : "Comma-separated values"
-                              }
-                              value={
-                                Array.isArray(field.state.value)
-                                  ? field.state.value.map(String).join(", ")
-                                  : String(field.state.value ?? "")
-                              }
-                              aria-invalid={activeError ? "true" : "false"}
-                              aria-describedby={describedByIds}
-                              onChange={(e) => {
-                                field.handleChange(e.target.value)
-                                checkCorrection(fieldKey, spec, e.target.value)
-                              }}
-                              onBlur={() =>
-                                validateField(fieldKey, spec, field.state.value)
-                              }
-                              {...stylex.props(
-                                ui.field,
-                                ui.full,
-                                Boolean(activeError) && styles.inputInvalid,
-                              )}
-                            />
-                          ) : stringEnumOptions &&
-                            stringEnumOptions.length > 0 ? (
-                            <select
-                              ref={(el) => {
-                                if (el) controlRefs.current.set(fieldKey, el)
-                              }}
-                              id={controlId}
-                              required={isReq}
-                              value={String(field.state.value ?? "")}
-                              aria-invalid={activeError ? "true" : "false"}
-                              aria-describedby={describedByIds}
-                              onChange={(e) => {
-                                field.handleChange(e.target.value)
-                                checkCorrection(fieldKey, spec, e.target.value)
-                              }}
-                              onBlur={() =>
-                                validateField(fieldKey, spec, field.state.value)
-                              }
-                              {...stylex.props(
-                                ui.field,
-                                ui.full,
-                                Boolean(activeError) && styles.inputInvalid,
-                              )}
+                              {...stylex.props(ui.field, ui.full)}
                             >
-                              <option value="" disabled={isReq}>
-                                {isReq ? "Choose an option" : "Not specified"}
-                              </option>
-                              {stringEnumOptions.map((opt) => (
-                                <option key={opt} value={opt}>
-                                  {opt}
+                              {unionBranches.map((br, idx) => (
+                                <option key={idx} value={String(idx)}>
+                                  {describeBranchOption(br, idx)}
                                 </option>
                               ))}
                             </select>
-                          ) : controlSpec.type === "integer" ||
-                            controlSpec.type === "number" ? (
-                            <input
-                              ref={(el) => {
-                                if (el) controlRefs.current.set(fieldKey, el)
-                              }}
-                              id={controlId}
-                              required={isReq}
-                              type="number"
-                              inputMode={
-                                controlSpec.type === "integer"
-                                  ? "numeric"
-                                  : "decimal"
-                              }
-                              min={controlSpec.minimum}
-                              max={controlSpec.maximum}
-                              step={controlSpec.type === "integer" ? 1 : "any"}
-                              value={String(field.state.value ?? "")}
-                              aria-invalid={activeError ? "true" : "false"}
-                              aria-describedby={describedByIds}
-                              onChange={(e) => {
-                                const raw = e.target.value
-                                field.handleChange(raw)
-                                checkCorrection(fieldKey, spec, raw)
-                              }}
-                              onBlur={() =>
-                                validateField(fieldKey, spec, field.state.value)
-                              }
-                              {...stylex.props(
-                                ui.field,
-                                ui.full,
-                                Boolean(activeError) && styles.inputInvalid,
-                              )}
-                            />
-                          ) : isWide ? (
-                            <textarea
-                              ref={(el) => {
-                                if (el) controlRefs.current.set(fieldKey, el)
-                              }}
-                              id={controlId}
-                              required={isReq}
-                              value={String(field.state.value ?? "")}
-                              aria-invalid={activeError ? "true" : "false"}
-                              aria-describedby={describedByIds}
-                              onChange={(e) => {
-                                field.handleChange(e.target.value)
-                                checkCorrection(fieldKey, spec, e.target.value)
-                              }}
-                              onBlur={() =>
-                                validateField(fieldKey, spec, field.state.value)
-                              }
-                              {...stylex.props(
-                                ui.field,
-                                ui.textarea,
-                                Boolean(activeError) && styles.inputInvalid,
-                              )}
-                            />
-                          ) : (
-                            <input
-                              ref={(el) => {
-                                if (el) controlRefs.current.set(fieldKey, el)
-                              }}
-                              id={controlId}
-                              required={isReq}
-                              type="text"
-                              value={String(field.state.value ?? "")}
-                              autoCorrect={technicalField ? "off" : undefined}
-                              autoCapitalize={
-                                technicalField ? "none" : undefined
-                              }
-                              spellCheck={technicalField ? false : undefined}
-                              aria-invalid={activeError ? "true" : "false"}
-                              aria-describedby={describedByIds}
-                              onChange={(e) => {
-                                field.handleChange(e.target.value)
-                                checkCorrection(fieldKey, spec, e.target.value)
-                              }}
-                              onBlur={() =>
-                                validateField(fieldKey, spec, field.state.value)
-                              }
-                              {...stylex.props(
-                                ui.field,
-                                ui.full,
-                                Boolean(activeError) && styles.inputInvalid,
-                              )}
-                            />
-                          )}
-                        </>
-                      )}
+                          </label>
+                        ) : null}
 
+                        <BlueprintInput
+                          control={controlSpec}
+                          id={controlId}
+                          fieldKey={fieldKey}
+                          label={labelText}
+                          required={isReq}
+                          error={activeError}
+                          value={field.state.value}
+                          wide={isWide}
+                          description={
+                            controlSpec.description || spec.description
+                          }
+                          focusTarget={(el) => {
+                            if (el) controlRefs.current.set(fieldKey, el)
+                            else controlRefs.current.delete(fieldKey)
+                          }}
+                          change={(value) => {
+                            field.handleChange(value)
+                            checkCorrection(fieldKey, spec, value)
+                          }}
+                          blur={() => {
+                            field.handleBlur()
+                            validateField(fieldKey, spec, field.state.value)
+                          }}
+                        />
+                      </div>
                       {activeError ? (
-                        <p id={errorId} {...stylex.props(styles.errorMsg)}>
+                        <p
+                          id={errorId}
+                          role="alert"
+                          {...stylex.props(styles.errorMsg)}
+                        >
                           {activeError}
                         </p>
                       ) : null}

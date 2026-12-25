@@ -12,6 +12,17 @@ MSP operators with the required tenant permission can publish tenant-owned defin
 
 A tenant administrator can apply a schema patch, typed CEL expressions and an autonomy cap for one key and major. The base sets the fulfillment workflow and maximum autonomy. The schema uses the supported Draft 2020-12 subset with conjunctive local `$ref` siblings. A patch can narrow existing fields or add fields. Both visibility expressions and both transition guards must pass. Nonempty tenant priority and routing expressions replace the corresponding defaults. Disabling the override restores the base behavior. An incompatible patch makes only that edition unavailable until corrected or removed.
 
+### Blueprint field contract
+
+Publish one object schema. A schema and each characteristics document have a separate limit of 65,536 UTF-8 bytes. Use the exact keyword names and JSON types in [the shared contract cases](../../internal/blueprint/testdata/schema.json). The kernel and `@openmsp/blueprint-sdk` test these cases against the same expected outcomes.
+
+- Fields can be strings, booleans, integers, numbers or arrays. Omit optional fields that have no value. Explicit `null` is invalid for a declared field. `required` contains distinct nonempty field names.
+- `const` and nonempty `enum` lists use string, numeric or boolean literals. `1`, `"1"` and `true` are distinct. `uniqueItems` compares objects by member value regardless of key order. String lengths count Unicode code points.
+- Use `email` for a bare ASCII address with a dotted domain, `date` for a calendar date in `YYYY-MM-DD` form and `https-url` for an HTTPS address with a host. Use a pattern supported in both Go and JavaScript. Each pattern is limited to 512 UTF-8 bytes.
+- Numeric constraints, literals, defaults and examples must be finite. Schema integers must lie between `-9007199254740991` and `9007199254740991`. Submitted integers can span `-9223372036854775808` through `9223372036854775807`. Fractional values use double precision. An overflow or a nonzero fraction that would silently become an integer is rejected.
+
+Parse received characteristics with `parseBlueprintPayload` and send them with `stringifyBlueprintPayload`. The SDK uses `bigint` outside the safe JavaScript integer range. Give it the original JSON or a `bigint`. Converting an ID to `Number` first can permanently lose digits. The runtime needs JSON parse source text and `JSON.rawJSON` to round-trip large integers. The SDK fails when it cannot read or emit those integers exactly.
+
 ### Override writes
 
 - Call `ApplyTenantBlueprintOverride` without either expectation to create a record. A duplicate create fails with `Aborted`.

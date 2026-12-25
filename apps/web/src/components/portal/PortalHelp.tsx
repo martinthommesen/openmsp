@@ -1,3 +1,4 @@
+import { parseBlueprintPayload } from "@openmsp/blueprint-sdk"
 import {
   type Blueprint,
   type KnowledgeEntrySummary,
@@ -40,15 +41,11 @@ type HelpResult = {
 
 function readFields(json: string) {
   if (!json) return undefined
-  let fields: unknown
   try {
-    fields = JSON.parse(json)
+    return parseBlueprintPayload(json)
   } catch {
-    fields = undefined
-  }
-  if (!fields || typeof fields !== "object" || Array.isArray(fields))
     throw new Error("The suggested fields could not be read.")
-  return fields as Record<string, unknown>
+  }
 }
 
 export function PortalHelp({

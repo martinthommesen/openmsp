@@ -1,57 +1,22 @@
-const UUID_PATTERN =
-  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+import {
+  isInt64,
+  isPortableNumber,
+  parseFieldNumber,
+  parseBlueprintPayload,
+  stringifyBlueprintPayload,
+} from "./payload.js"
+
+const UUID_PATTERN = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
 const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*$/
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
-const EMAIL_PATTERN = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/
+const MAILBOX_LOCAL = /^[A-Za-z0-9!#$%&'*+\/=?^_{|}~.\x60-]+$/
+const DOMAIN_LABEL = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
 const MAX_SCHEMA_REF_DEPTH = 16
 const MAX_REGEX_PATTERN_BYTES = 512
 const MAX_SCHEMA_BYTES = 64 * 1024
+const MAX_PAYLOAD_BYTES = 64 * 1024
 
 const utf8Encoder = new TextEncoder()
-
-export const SUPPORTED_ROOT_SCHEMA_KEYWORDS = new Set<string>([
-  "$schema",
-  "$id",
-  "$ref",
-  "$comment",
-  "title",
-  "description",
-  "type",
-  "properties",
-  "required",
-  "additionalProperties",
-  "$defs",
-  "definitions",
-  "default",
-  "examples",
-])
-
-export const SUPPORTED_PROPERTY_SCHEMA_KEYWORDS = new Set<string>([
-  "$ref",
-  "$comment",
-  "type",
-  "title",
-  "description",
-  "default",
-  "examples",
-  "const",
-  "enum",
-  "anyOf",
-  "oneOf",
-  "minLength",
-  "maxLength",
-  "pattern",
-  "patterns",
-  "format",
-  "minimum",
-  "maximum",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-  "minItems",
-  "maxItems",
-  "uniqueItems",
-  "items",
-])
 
 export type BlueprintScalarType = "string" | "integer" | "number" | "boolean" | "array"
 
@@ -144,7 +109,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 
 /**
  * Counts Unicode code points (scalar values), matching Go's `utf8.RuneCountInString`
- * rather than JavaScript UTF-16 `.length` code units (`W18`).
+ * rather than JavaScript UTF-16 `.length` code units.
  */
 export const countUnicodeCodePoints = (value: string): number =>
   Array.from(value).length
@@ -229,7 +194,7 @@ export const isValidRfc3986Uri = (value: string): boolean => {
   const rest = value.slice(colonIdx + 1)
   const lowerScheme = scheme.toLowerCase()
   if (lowerScheme === "http" || lowerScheme === "https") {
-    if (!rest.startsWith("//")) {
+    if (!rest.startsWith("//") || rest.startsWith("///")) {
       return false
     }
     try {
@@ -282,7 +247,22 @@ export const isValidHttpsUrl = (value: string): boolean => {
 
 export const isValidUuid = (value: string): boolean => UUID_PATTERN.test(value)
 
-export const isValidEmailAddress = (value: string): boolean => EMAIL_PATTERN.test(value)
+export const isValidEmailAddress = (value: string): boolean => {
+  const [local, domain] = value.split("@")
+  return Boolean(
+    local &&
+    domain &&
+    local.length <= 64 &&
+    value.length <= 254 &&
+    value.lastIndexOf("@") === local.length &&
+    MAILBOX_LOCAL.test(local) &&
+    !local.startsWith(".") &&
+    !local.endsWith(".") &&
+    !local.includes("..") &&
+    domain.includes(".") &&
+    domain.split(".").every((label) => DOMAIN_LABEL.test(label)),
+  )
+}
 
 export const isValidIsoDate = (value: string): boolean => {
   const match = ISO_DATE_PATTERN.exec(value)
@@ -295,7 +275,9 @@ export const isValidIsoDate = (value: string): boolean => {
   if (month < 1 || month > 12 || day < 1 || day > 31) {
     return false
   }
-  const date = new Date(Date.UTC(year, month - 1, day))
+  // Date.UTC treats years below 100 as offsets from 1900.
+  const date = new Date(0)
+  date.setUTCFullYear(year, month - 1, day)
   return (
     date.getUTCFullYear() === year &&
     date.getUTCMonth() === month - 1 &&
@@ -303,21 +285,21 @@ export const isValidIsoDate = (value: string): boolean => {
   )
 }
 
-export const typedUniqueItemKey = (value: unknown): string => {
-  if (typeof value === "string") {
-    return `s:${value}`
-  }
-  if (typeof value === "boolean") {
-    return value ? "b:1" : "b:0"
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    if (Number.isInteger(value)) {
-      return `i:${String(Math.trunc(value))}`
-    }
-    return `f:${String(value)}`
-  }
-  return `j:${JSON.stringify(value)}`
+// Objects compare by member value, regardless of key order. Type tags
+// distinguish literal strings from numeric values at every nesting level.
+function itemIdentity(value: unknown): unknown {
+  if (Array.isArray(value)) return ["array", value.map(itemIdentity)]
+  if (isRecord(value))
+    return [
+      "object",
+      Object.keys(value)
+        .sort()
+        .map((k) => [k, itemIdentity(value[k])]),
+    ]
+  if (typeof value === "number" || typeof value === "bigint") return ["number", String(value)]
+  return value
 }
+export const typedUniqueItemKey = (value: unknown): string => JSON.stringify(itemIdentity(value))
 
 const schemaValuesEqual = (a: unknown, b: unknown): boolean => {
   if (typeof a === "string" && typeof b === "string") {
@@ -326,6 +308,8 @@ const schemaValuesEqual = (a: unknown, b: unknown): boolean => {
   if (typeof a === "boolean" && typeof b === "boolean") {
     return a === b
   }
+  if (typeof b === "bigint" && typeof a === "number" && Number.isSafeInteger(a))
+    return BigInt(a) === b
   if (typeof a === "number" && typeof b === "number") {
     return Number.isFinite(a) && Number.isFinite(b) && a === b
   }
@@ -372,17 +356,76 @@ const isRawObjectDef = (node: Record<string, unknown>): boolean =>
   Object.hasOwn(node, "required") ||
   Object.hasOwn(node, "additionalProperties")
 
+type KeywordRule = (value: unknown) => boolean
+const isText = (v: unknown): v is string => typeof v === "string"
+const nonemptyText: KeywordRule = (v) => isText(v) && v.trim() !== ""
+const isFlag: KeywordRule = (v) => typeof v === "boolean"
+const isCount: KeywordRule = (v) => Number.isSafeInteger(v)
+const isLiteral: KeywordRule = (v) => isText(v) || isFlag(v) || isPortableNumber(v)
+const isUnion: KeywordRule = (v) => Array.isArray(v) && v.length > 0 && v.every(isRecord)
+const metadata = {
+  $ref: nonemptyText,
+  $comment: isText,
+  type: nonemptyText,
+  title: isText,
+  description: isText,
+  default: () => true,
+  examples: Array.isArray,
+}
+
+const rootKeywords: Record<string, KeywordRule> = {
+  ...metadata,
+  $schema: isText,
+  $id: isText,
+  $defs: isRecord,
+  definitions: isRecord,
+  properties: isRecord,
+  required: (v) => Array.isArray(v) && v.every(nonemptyText) && new Set(v).size === v.length,
+  additionalProperties: isFlag,
+}
+const propertyKeywords: Record<keyof JsonSchemaPropertySpec, KeywordRule> = {
+  ...metadata,
+  const: isLiteral,
+  enum: (v) => Array.isArray(v) && v.length > 0 && v.every(isLiteral),
+  anyOf: isUnion,
+  oneOf: isUnion,
+  minLength: isCount,
+  maxLength: isCount,
+  pattern: isText,
+  patterns: (v) => Array.isArray(v) && v.every(isText),
+  format: isText,
+  minimum: isPortableNumber,
+  maximum: isPortableNumber,
+  exclusiveMinimum: isPortableNumber,
+  exclusiveMaximum: isPortableNumber,
+  minItems: isCount,
+  maxItems: isCount,
+  uniqueItems: isFlag,
+  items: isRecord,
+}
+
+export const SUPPORTED_ROOT_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set(
+  Object.keys(rootKeywords),
+)
+export const SUPPORTED_PROPERTY_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set(
+  Object.keys(propertyKeywords),
+)
+
 const assertSupportedKeywords = (
   path: string,
   node: Record<string, unknown>,
-  allowed: ReadonlySet<string>,
+  rules: Readonly<Record<string, KeywordRule>>,
 ): void => {
-  const unknown = Object.keys(node).filter((k) => !allowed.has(k))
+  const unknown = Object.keys(node).filter((k) => !Object.hasOwn(rules, k))
   if (unknown.length > 0) {
     throw new BlueprintSchemaUnsupportedError(
       `${path} uses unsupported JSON Schema keyword(s): ${unknown.join(", ")}`,
       unknown,
     )
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (!rules[key]!(value))
+      throw new BlueprintSchemaUnsupportedError(`${path} has an invalid "${key}" value`)
   }
 }
 
@@ -591,7 +634,7 @@ const validateNormalizedPropertyDef = (
       )
     }
     try {
-      new RegExp(pat)
+      new RegExp(pat, "u")
     } catch (err) {
       throw new BlueprintSchemaUnsupportedError(
         `Field "${name}" has invalid regex pattern "${pat}": ${err instanceof Error ? err.message : String(err)}`,
@@ -805,7 +848,7 @@ const normalizeRawPropertyNode = (
       `Field "${name}" exceeds maximum $ref/union nesting depth (${MAX_SCHEMA_REF_DEPTH})`,
     )
   }
-  assertSupportedKeywords(`Field "${name}"`, node, SUPPORTED_PROPERTY_SCHEMA_KEYWORDS)
+  assertSupportedKeywords(`Field "${name}"`, node, propertyKeywords)
 
   const refRaw = typeof node["$ref"] === "string" ? node["$ref"].trim() : ""
   if (refRaw !== "") {
@@ -946,7 +989,7 @@ const resolveRootObjectSchema = (
       `Blueprint root schema exceeds maximum $ref nesting depth (${MAX_SCHEMA_REF_DEPTH})`,
     )
   }
-  assertSupportedKeywords("Root schema", rawObj, SUPPORTED_ROOT_SCHEMA_KEYWORDS)
+  assertSupportedKeywords("Root schema", rawObj, rootKeywords)
   if (rawObj["type"] !== undefined && rawObj["type"] !== "object") {
     throw new BlueprintSchemaUnsupportedError(
       `Blueprint root schema type must be "object", got "${String(rawObj["type"])}"`,
@@ -1039,29 +1082,35 @@ const resolveRootObjectSchema = (
 export const parseAndNormalizeBlueprintSchema = (
   rawInput: string | Record<string, unknown>,
 ): NormalizedBlueprintSchema => {
-  let rawObj: unknown
-  if (typeof rawInput === "string") {
-    const trimmed = rawInput.trim()
-    if (trimmed === "" || trimmed === "{}") {
-      return {
-        required: new Set(),
-        additionalProperties: true,
-        properties: new Map(),
-      }
+  const text = typeof rawInput === "string" ? rawInput.trim() : undefined
+  if (text === "") return { required: new Set(), additionalProperties: true, properties: new Map() }
+  const checkSize = (raw: string) => {
+    if (utf8Encoder.encode(raw).byteLength > MAX_SCHEMA_BYTES) {
+      throw new BlueprintSchemaUnsupportedError(
+        `Blueprint schema exceeds ${MAX_SCHEMA_BYTES} bytes`,
+      )
     }
-    if (utf8Encoder.encode(trimmed).byteLength > MAX_SCHEMA_BYTES) {
-      throw new BlueprintSchemaUnsupportedError(`Blueprint schema exceeds ${MAX_SCHEMA_BYTES} bytes`)
-    }
-    rawObj = JSON.parse(trimmed)
-  } else {
-    rawObj = rawInput
   }
-
+  if (text !== undefined) checkSize(text)
+  let rawObj: unknown
+  try {
+    rawObj = text === undefined ? rawInput : parseBlueprintPayload(text)
+  } catch (cause) {
+    throw new BlueprintSchemaUnsupportedError(
+      cause instanceof RangeError ? cause.message : "Blueprint JSON Schema must be a JSON object",
+    )
+  }
   if (!isRecord(rawObj)) {
     throw new BlueprintSchemaUnsupportedError("Blueprint JSON Schema must be a JSON object")
   }
-  assertSupportedKeywords("Root schema", rawObj, SUPPORTED_ROOT_SCHEMA_KEYWORDS)
-
+  const serialized = JSON.stringify(rawObj, (_key, v: unknown) => {
+    if (typeof v === "bigint" || (typeof v === "number" && !isPortableNumber(v)))
+      throw new BlueprintSchemaUnsupportedError(
+        "Schema numbers must be finite and integers must be in the safe integer range.",
+      )
+    return v
+  })
+  if (text === undefined) checkSize(serialized)
   const combinedRawDefs = new Map<string, Record<string, unknown>>()
   for (const defsKey of ["definitions", "$defs"] as const) {
     const rawDefs = rawObj[defsKey]
@@ -1133,7 +1182,7 @@ export const parseAndNormalizeBlueprintSchema = (
 const checkNumericConstraints = (
   name: string,
   spec: NormalizedBlueprintPropertySpec,
-  num: number,
+  num: number | bigint,
 ): string | null => {
   if (spec.minimum !== undefined && num < spec.minimum) {
     return `${name} must be at least ${spec.minimum}`
@@ -1276,7 +1325,7 @@ const validateNormalizedScalarValue = (
         return `${name} must be at most ${spec.maxLength} characters`
       }
       for (const pat of spec.patterns) {
-        if (!new RegExp(pat).test(val)) {
+        if (!new RegExp(pat, "u").test(val)) {
           return spec.description
             ? `Check the format shown for ${name}.`
             : `${name} must match the pattern "${pat}"`
@@ -1317,13 +1366,13 @@ const validateNormalizedScalarValue = (
       return null
     }
     case "integer": {
-      if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
+      if (!isInt64(val) && (!isPortableNumber(val) || !Number.isInteger(val))) {
         return `${name} must be a whole number`
       }
       return checkNumericConstraints(name, spec, val)
     }
     case "number": {
-      if (typeof val !== "number" || !Number.isFinite(val)) {
+      if (!isInt64(val) && !isPortableNumber(val)) {
         return `Field "${name}" must be a number`
       }
       return checkNumericConstraints(name, spec, val)
@@ -1394,16 +1443,36 @@ const parseFreeformTokens = (rawValue: unknown): ReadonlyArray<unknown> => {
   return []
 }
 
+function coerceNumber(
+  raw: unknown,
+  type: "number" | "integer",
+): { ok: true; value: number | bigint } | { ok: false; error: string } {
+  const value = typeof raw === "string" ? parseFieldNumber(raw, type === "integer") : raw
+  if (isInt64(value) || (isPortableNumber(value) && (type === "number" || Number.isInteger(value))))
+    return { ok: true, value }
+  return {
+    ok: false,
+    error:
+      type === "integer"
+        ? "Enter a whole number within the signed 64-bit range."
+        : "Enter a valid number.",
+  }
+}
+
 /**
  * Coerces browser form input (such as comma/newline-delimited text inputs for
  * boolean or numeric arrays, or numeric strings) into the exact JSON types
- * enforced by Go's `ValidatePayloadAgainstBlueprint` (`W18`).
+ * enforced by Go's `ValidatePayloadAgainstBlueprint`.
  */
 export const coerceBlueprintFieldValue = (
   spec: NormalizedBlueprintPropertySpec,
   rawValue: unknown,
-): { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: string } => {
+):
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly error: string } => {
   if (spec.type === "array") {
+    if (!Array.isArray(rawValue) && typeof rawValue !== "string")
+      return { ok: false, error: "Expected a list of values." }
     const tokens = parseFreeformTokens(rawValue)
     const itemType = spec.items?.type
     if (itemType === "boolean") {
@@ -1415,7 +1484,8 @@ export const coerceBlueprintFieldValue = (
           const lower = tok.trim().toLowerCase()
           if (lower === "true") coerced.push(true)
           else if (lower === "false") coerced.push(false)
-          else return { ok: false, error: `Boolean array items must be true or false (got "${tok}")` }
+          else
+            return { ok: false, error: `Boolean array items must be true or false (got "${tok}")` }
         } else {
           return { ok: false, error: `Boolean array items must be true or false` }
         }
@@ -1423,39 +1493,24 @@ export const coerceBlueprintFieldValue = (
       return { ok: true, value: coerced }
     }
     if (itemType === "integer" || itemType === "number") {
-      const coerced: Array<number> = []
+      const coerced: Array<number | bigint> = []
       for (const tok of tokens) {
-        const n = typeof tok === "number" ? tok : Number(String(tok).trim())
-        if (!Number.isFinite(n)) {
-          return { ok: false, error: `Array items must be valid numbers (got "${String(tok)}")` }
-        }
-        if (itemType === "integer" && !Number.isInteger(n)) {
-          return { ok: false, error: `Array items must be whole integers (got "${String(tok)}")` }
-        }
-        coerced.push(n)
+        const item = coerceNumber(tok, itemType)
+        if (!item.ok) return item
+        coerced.push(item.value)
       }
       return { ok: true, value: coerced }
     }
     return {
       ok: true,
-      value: tokens.map((tok) => (typeof tok === "string" ? tok : String(tok))),
+      value: tokens,
     }
   }
 
   if (spec.type === "integer" || spec.type === "number") {
-    if (typeof rawValue === "number") {
-      return { ok: true, value: rawValue }
-    }
-    if (typeof rawValue === "string") {
-      const trimmed = rawValue.trim()
-      if (trimmed === "") return { ok: true, value: undefined }
-      const n = Number(trimmed)
-      if (!Number.isFinite(n)) {
-        return { ok: false, error: `Must be a valid ${spec.type}` }
-      }
-      return { ok: true, value: n }
-    }
-    return { ok: true, value: rawValue }
+    if (typeof rawValue === "string" && rawValue.trim() === "")
+      return { ok: true, value: undefined }
+    return coerceNumber(rawValue, spec.type)
   }
 
   if (spec.type === "boolean") {
@@ -1481,22 +1536,17 @@ export const validateBlueprintPropertyValue = (
   rawValue: unknown,
   options?: { readonly coerceFormInput?: boolean },
 ): string | null => {
-  const value = options?.coerceFormInput
-    ? (() => {
-        const coerced = coerceBlueprintFieldValue(spec, rawValue)
-        return coerced.ok ? coerced.value : coerced
-      })()
-    : rawValue
-
-  if (isRecord(value) && value["ok"] === false && typeof value["error"] === "string") {
-    return `Field "${fieldKey}": ${value["error"]}`
+  let value = rawValue
+  if (options?.coerceFormInput && value != null) {
+    const parsed = coerceBlueprintFieldValue(spec, value)
+    if (!parsed.ok) return `Field "${fieldKey}": ${parsed.error}`
+    value = parsed.value
   }
-
-  if (value === undefined || value === null) {
+  if (value === undefined) {
     return isRequired ? `Missing required blueprint field "${fieldKey}"` : null
   }
-  if (typeof value === "string" && value.trim() === "") {
-    if (!isRequired) return null
+  if (value === null) return `Field "${fieldKey}" cannot be null`
+  if (isRequired && typeof value === "string" && value.trim() === "") {
     if (!allowsEmptyRequiredString(spec)) {
       if (spec.minLength !== undefined && spec.minLength > 0) {
         return `Field "${fieldKey}" must be at least ${spec.minLength} characters`
@@ -1527,207 +1577,59 @@ export const validateBlueprintPayload = (
   const errors: Record<string, string> = Object.create(null)
   const normalized: Record<string, unknown> = Object.create(null)
 
-  if (!schema.additionalProperties) {
-    for (const key of Object.keys(payload)) {
-      if (!schema.properties.has(key)) {
-        errors[key] = `Unknown field "${key}" is not permitted by blueprint schema`
-      }
+  if (!isRecord(payload)) {
+    const firstError = "Blueprint payload must be a JSON object"
+    return { ok: false, errors: { "": firstError }, firstError }
+  }
+  for (const [key, value] of Object.entries(payload)) {
+    if (schema.properties.has(key) || value === undefined) continue
+    if (!schema.additionalProperties) {
+      errors[key] = `Unknown field "${key}" is not permitted by blueprint schema`
+    } else {
+      normalized[key] = value
     }
   }
 
   for (const reqField of schema.required) {
-    if (!Object.hasOwn(payload, reqField) || payload[reqField] === undefined || payload[reqField] === null) {
+    const value = payload[reqField]
+    if (!Object.hasOwn(payload, reqField) || value == null) {
       errors[reqField] = `Missing required blueprint field "${reqField}"`
+    } else if (!schema.properties.has(reqField) && isText(value) && !value.trim()) {
+      errors[reqField] = `Required blueprint field "${reqField}" cannot be empty`
     }
   }
 
   for (const [key, spec] of schema.properties.entries()) {
     const isReq = schema.required.has(key)
-    const hasKey = Object.hasOwn(payload, key) && payload[key] !== undefined && payload[key] !== null
+    const hasKey = Object.hasOwn(payload, key) && payload[key] !== undefined
     if (!hasKey) {
       continue
     }
-    const rawVal = payload[key]
-    if (options?.coerceFormInput) {
-      const coerced = coerceBlueprintFieldValue(spec, rawVal)
+    let value = payload[key]
+    if (options?.coerceFormInput && value !== null) {
+      const coerced = coerceBlueprintFieldValue(spec, value)
       if (!coerced.ok) {
         errors[key] = `Field "${key}": ${coerced.error}`
         continue
       }
-      const err = validateBlueprintPropertyValue(key, spec, isReq, coerced.value)
-      if (err) {
-        errors[key] = err
-      } else if (coerced.value !== undefined) {
-        normalized[key] = coerced.value
-      }
-    } else {
-      const err = validateBlueprintPropertyValue(key, spec, isReq, rawVal)
-      if (err) {
-        errors[key] = err
-      } else {
-        normalized[key] = rawVal
-      }
+      value = coerced.value
     }
+    const err = validateBlueprintPropertyValue(key, spec, isReq, value)
+    if (err) errors[key] = err
+    else if (value !== undefined) normalized[key] = value
   }
 
   const firstError = Object.values(errors)[0]
   if (firstError) {
     return { ok: false, errors, firstError }
   }
+  try {
+    if (utf8Encoder.encode(stringifyBlueprintPayload(normalized)).byteLength > MAX_PAYLOAD_BYTES) {
+      throw new RangeError(`Blueprint payload exceeds ${MAX_PAYLOAD_BYTES} bytes`)
+    }
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : "Invalid JSON payload"
+    return { ok: false, errors: { "": message }, firstError: message }
+  }
   return { ok: true, normalized }
 }
-
-export interface BlueprintSchemaParityFixture {
-  readonly id: string
-  readonly description: string
-  readonly schema: Record<string, unknown>
-  readonly expectSchemaError?: boolean
-  readonly validPayloads: ReadonlyArray<Record<string, unknown>>
-  readonly invalidPayloads: ReadonlyArray<Record<string, unknown>>
-}
-
-/**
- * Shared Go / SDK / Browser (`DynamicBlueprintForm.tsx`) parity fixtures for
- * `W18`, `K12`, and `K29`.
- */
-export const BLUEPRINT_SCHEMA_PARITY_FIXTURES: ReadonlyArray<BlueprintSchemaParityFixture> = [
-  {
-    id: "w18-boolean-array-bounds-unique",
-    description: "Typed boolean array with minItems, maxItems, and uniqueItems",
-    schema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["feature_flags"],
-      properties: {
-        feature_flags: {
-          type: "array",
-          minItems: 1,
-          maxItems: 2,
-          uniqueItems: true,
-          items: { type: "boolean" },
-        },
-      },
-    },
-    validPayloads: [{ feature_flags: [true] }, { feature_flags: [true, false] }],
-    invalidPayloads: [
-      { feature_flags: ["true", "false"] },
-      { feature_flags: [true, true] },
-      { feature_flags: [] },
-      { feature_flags: [true, false, true] },
-    ],
-  },
-  {
-    id: "w18-opaque-uri-and-https-url",
-    description: "RFC 3986 opaque URIs (sid:, urn:) for format=uri and strict host HTTPS for format=https-url",
-    schema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        resource_uri: { type: "string", format: "uri" },
-        endpoint_https: { type: "string", format: "https-url" },
-      },
-    },
-    validPayloads: [
-      { resource_uri: "sid:cfs:fjordbank:payments" },
-      { resource_uri: "urn:example:123" },
-      { resource_uri: "https://console.fjordbank.no/app" },
-      { endpoint_https: "https://console.fjordbank.no/app" },
-    ],
-    invalidPayloads: [
-      { resource_uri: "not-a-uri" },
-      { resource_uri: "sid:cfs:fjordbank payments" },
-      { resource_uri: "https://" },
-      { endpoint_https: "http://console.fjordbank.no/app" },
-      { endpoint_https: "sid:cfs:fjordbank:payments" },
-    ],
-  },
-  {
-    id: "w18-unicode-codepoint-length",
-    description: "Unicode code-point minLength/maxLength matching Go utf8.RuneCountInString",
-    schema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["emoji_tag"],
-      properties: {
-        emoji_tag: { type: "string", minLength: 2, maxLength: 3 },
-      },
-    },
-    validPayloads: [{ emoji_tag: "🚀🔥" }, { emoji_tag: "🚀🔥⚡" }],
-    invalidPayloads: [{ emoji_tag: "🚀" }, { emoji_tag: "🚀🔥⚡✨" }],
-  },
-  {
-    id: "w18-multi-pattern-and-oneof",
-    description: "Multi-pattern conjunction and exclusive oneOf composition",
-    schema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {
-        slug: { type: "string", pattern: "^[a-z0-9-]+$", patterns: ["^[a-z0-9-]+$", "^fb-"] },
-        target_ref: {
-          oneOf: [
-            { type: "string", pattern: "^http-" },
-            { type: "string", pattern: "-internal$" },
-          ],
-        },
-      },
-    },
-    validPayloads: [
-      { slug: "fb-payments", target_ref: "http-public" },
-      { slug: "fb-ledger", target_ref: "grpc-internal" },
-    ],
-    invalidPayloads: [
-      { slug: "fb-UPPER" },
-      { slug: "oslo-app" },
-      { target_ref: "http-internal" },
-      { target_ref: "grpc-public" },
-    ],
-  },
-  {
-    id: "k29-ref-sibling-logical-and",
-    description: "Draft 2020-12 $ref + sibling keywords evaluated jointly (logical AND)",
-    schema: {
-      type: "object",
-      $defs: {
-        Plan: { type: "integer", maximum: 4 },
-        Env: { type: "string", enum: ["dev", "staging", "prod"] },
-      },
-      properties: {
-        cpu: { $ref: "#/$defs/Plan", maximum: 8 },
-        env: { $ref: "#/$defs/Env", enum: ["staging", "prod", "qa"] },
-      },
-    },
-    validPayloads: [{ cpu: 4, env: "staging" }],
-    invalidPayloads: [{ cpu: 6 }, { env: "dev" }, { env: "qa" }],
-  },
-  {
-    id: "k12-named-root-ref",
-    description: "Root $ref pointing to $defs object specification with required fields",
-    schema: {
-      $schema: "https://json-schema.org/draft/2020-12/schema",
-      $defs: {
-        NamedSchema: {
-          type: "object",
-          required: ["namespace_slug"],
-          properties: {
-            namespace_slug: { type: "string", pattern: "^[a-z0-9-]{3,32}$" },
-          },
-          additionalProperties: false,
-        },
-      },
-      $ref: "#/$defs/NamedSchema",
-    },
-    validPayloads: [{ namespace_slug: "payments-prod" }],
-    invalidPayloads: [{}, { namespace_slug: "payments-prod", rogue: true }],
-  },
-  {
-    id: "w18-unsupported-keyword-fail-closed",
-    description: "Unsupported JSON Schema keywords fail closed before ordering",
-    schema: {
-      type: "object",
-      patternProperties: { "^x-": { type: "string" } },
-    },
-    expectSchemaError: true,
-    validPayloads: [],
-    invalidPayloads: [],
-  },
-]

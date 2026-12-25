@@ -1,3 +1,4 @@
+import { stringifyBlueprintPayload } from "@openmsp/blueprint-sdk"
 import {
   TicketComposer,
   type SupportDraft,
@@ -388,7 +389,7 @@ export function ClientPortal() {
       return
 
     const impactedUris = relatedService.uri ? [relatedService.uri] : []
-    const charsJson = JSON.stringify(validatedFields)
+    const charsJson = stringifyBlueprintPayload(validatedFields)
     const primarySlug =
       String(
         validatedFields["namespace_slug"] ??

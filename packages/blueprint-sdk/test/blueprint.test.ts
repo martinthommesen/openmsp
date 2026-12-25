@@ -1,10 +1,10 @@
+import cases from "../../../internal/blueprint/testdata/schema.json"
 import generated from "../../../internal/blueprint/starters.json"
 import { AutonomyTier, BlueprintKind, DEMO_IDS } from "@openmsp/rpc-contracts"
 import { Effect, Either, Schema } from "effect"
 import { describe, expect, it } from "vitest"
 
 import {
-  BLUEPRINT_SCHEMA_PARITY_FIXTURES,
   BlueprintSchemaUnsupportedError,
   coerceBlueprintFieldValue,
   compileBlueprintManifest,
@@ -19,6 +19,8 @@ import {
   k8sNamespaceBlueprint,
   starterBlueprints,
   parseAndNormalizeBlueprintSchema,
+  parseBlueprintPayload,
+  stringifyBlueprintPayload,
   toUpsertTenantBlueprintOverrideInput,
   typedUniqueItemKey,
   validateBlueprintPayload,
@@ -360,29 +362,23 @@ describe("@openmsp/blueprint-sdk", () => {
     }
   })
 
-  it("satisfies every shared W18/K12/K29 parity fixture and form coercion rule", () => {
-    for (const fixture of BLUEPRINT_SCHEMA_PARITY_FIXTURES) {
-      if (fixture.expectSchemaError) {
-        expect(() => parseAndNormalizeBlueprintSchema(fixture.schema)).toThrow(
-          BlueprintSchemaUnsupportedError,
-        )
-        continue
-      }
-
-      const normalizedSchema = parseAndNormalizeBlueprintSchema(fixture.schema)
-      for (const validPayload of fixture.validPayloads) {
-        const res = validateBlueprintPayload(normalizedSchema, validPayload)
-        expect(res.ok, `${fixture.id} valid payload ${JSON.stringify(validPayload)}`).toBe(true)
-      }
-      for (const invalidPayload of fixture.invalidPayloads) {
-        const res = validateBlueprintPayload(normalizedSchema, invalidPayload)
-        expect(res.ok, `${fixture.id} invalid payload ${JSON.stringify(invalidPayload)}`).toBe(
-          false,
-        )
-      }
+  it.each(cases)("matches the Go schema contract for $id", (fixture) => {
+    if (fixture.expectSchemaError) {
+      expect(() => parseAndNormalizeBlueprintSchema(fixture.schema)).toThrow(
+        BlueprintSchemaUnsupportedError,
+      )
+      return
     }
+    const schema = parseAndNormalizeBlueprintSchema(fixture.schema)
+    for (const value of fixture.validPayloads) {
+      expect(validateBlueprintPayload(schema, value)).toEqual({ ok: true, normalized: value })
+    }
+    for (const value of fixture.invalidPayloads) {
+      expect(validateBlueprintPayload(schema, value).ok, JSON.stringify(value)).toBe(false)
+    }
+  })
 
-    // Coercion converts browser string tokens into real boolean[] (never string[])
+  it("coerces form values before validation", () => {
     const boolArraySchema = parseAndNormalizeBlueprintSchema({
       type: "object",
       required: ["flags"],
@@ -430,5 +426,82 @@ describe("@openmsp/blueprint-sdk", () => {
     expect(typedUniqueItemKey(1)).not.toBe(typedUniqueItemKey("1"))
     expect(typedUniqueItemKey(1)).not.toBe(typedUniqueItemKey(true))
     expect(typedUniqueItemKey(1)).toBe(typedUniqueItemKey(1.0))
+  })
+})
+
+describe("Blueprint JSON numbers", () => {
+  const schema = {
+    type: "object",
+    properties: {
+      ids: { type: "array", items: { type: "integer" }, uniqueItems: true },
+      quota: { type: "integer", minimum: 1 },
+    },
+  }
+  it("keeps distinct integers through parsing, form input and JSON serialization", () => {
+    const raw =
+      '{"ids":[9007199254740993,9007199254740992,-9223372036854775808],"quota":9223372036854775807}'
+    const fields = parseBlueprintPayload(raw)
+    expect(stringifyBlueprintPayload(fields)).toBe(raw)
+    const checked = validateBlueprintPayload(
+      schema,
+      {
+        ids: "9007199254740993, 9.007199254740992e15, -9223372036854775808",
+        quota: "9223372036854775807.0",
+      },
+      { coerceFormInput: true },
+    )
+    expect(checked).toEqual({ ok: true, normalized: fields })
+    expect(validateBlueprintPayload(schema, { quota: -9223372036854775808n }).ok).toBe(false)
+    expect(
+      validateBlueprintPayload(
+        schema,
+        { ids: "9223372036854775807,9223372036854775807" },
+        { coerceFormInput: true },
+      ).ok,
+    ).toBe(false)
+    expect(validateBlueprintPayload(schema, { quota: Number.MAX_SAFE_INTEGER + 1 }).ok).toBe(false)
+  })
+  it.each([
+    "9223372036854775808",
+    "-9223372036854775809",
+    "1e400",
+    "1e-400",
+    "1.00000000000000001",
+  ])("rejects an unrepresentable token %s", (value) => {
+    expect(() =>
+      parseAndNormalizeBlueprintSchema('{"properties":{"quota":{"minimum":' + value + "}}}"),
+    ).toThrow(BlueprintSchemaUnsupportedError)
+    expect(() => parseBlueprintPayload('{"quota":' + value + "}")).toThrow()
+    expect(validateBlueprintPayload(schema, { quota: value }, { coerceFormInput: true }).ok).toBe(
+      false,
+    )
+  })
+  it("compares integer literals and nested IDs by value", () => {
+    const id = { type: "integer", const: 1 }
+    const items = { type: "array", uniqueItems: true }
+    const records = [{ id: 9007199254740993n }, { id: 9007199254740992n }]
+    const check = (list: typeof records) =>
+      validateBlueprintPayload({ properties: { id, items } }, { id: 1n, items: list })
+    expect(check(records).ok).toBe(true)
+    expect(check([...records, { id: 9007199254740993n }]).ok).toBe(false)
+    expect(() =>
+      parseAndNormalizeBlueprintSchema({ properties: { id: { default: 9007199254740993n } } }),
+    ).toThrow(BlueprintSchemaUnsupportedError)
+  })
+  it("preserves the types of selections in mixed arrays", () => {
+    const choices = { type: "array", items: { enum: ["1", 1, false] }, uniqueItems: true }
+    const payload = { choices: ["1", 1, false] }
+    const check = (values: unknown) =>
+      validateBlueprintPayload({ properties: { choices } }, values as Record<string, unknown>, {
+        coerceFormInput: true,
+      })
+    expect(check(payload)).toEqual({ ok: true, normalized: payload })
+    expect(check({ choices: 42 }).ok).toBe(false)
+  })
+  it("counts UTF-8 bytes for both object and serialized input", () => {
+    const notes = "✨".repeat(22000)
+    expect(validateBlueprintPayload({}, { notes }).ok).toBe(false)
+    for (const input of [{ description: notes }, JSON.stringify({ description: notes })])
+      expect(() => parseAndNormalizeBlueprintSchema(input)).toThrow(/bytes/)
   })
 })

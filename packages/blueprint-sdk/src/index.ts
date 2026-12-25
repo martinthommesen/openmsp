@@ -8,10 +8,10 @@ import {
   isValidUuid,
 } from "./validation.js"
 
+export { parseBlueprintPayload, stringifyBlueprintPayload } from "./payload.js"
+
 export {
-  BLUEPRINT_SCHEMA_PARITY_FIXTURES,
   type BlueprintScalarType,
-  type BlueprintSchemaParityFixture,
   BlueprintSchemaUnsupportedError,
   type BlueprintSchemaValidationFailure,
   type BlueprintSchemaValidationResult,

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/mail"
+	"math/big"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -999,6 +999,9 @@ func ParseAndValidateSchemaSpec(schemaJSON string) (ObjectSchemaSpec, error) {
 	if len(trimmed) > MaxBlueprintSchemaBytes {
 		return ObjectSchemaSpec{}, fmt.Errorf("blueprint schema exceeds %d bytes", MaxBlueprintSchemaBytes)
 	}
+	if err := checkSchemaInput(trimmed); err != nil {
+		return ObjectSchemaSpec{}, fmt.Errorf("parse blueprint json_schema: %w", err)
+	}
 	var rawSpec rawObjectSchemaSpec
 	if err := decodeStrictSchemaJSON(trimmed, &rawSpec); err != nil {
 		return ObjectSchemaSpec{}, fmt.Errorf("parse blueprint json_schema: %w", err)
@@ -1454,6 +1457,9 @@ func MergeLayer2Schema(baseSchemaJSON, overrideSchemaJSON string) (ObjectSchemaS
 	_, hasRef := rawMap["$ref"]
 
 	if hasType || hasProps || hasReq || hasAddProps || hasDefs || hasLegacyDefs || hasRef {
+		if err := checkSchemaInput(ovTrimmed); err != nil {
+			return ObjectSchemaSpec{}, fmt.Errorf("parse layer-2 schema object: %w", err)
+		}
 		var rawOv rawObjectSchemaSpec
 		if err := decodeStrictSchemaJSON(ovTrimmed, &rawOv); err != nil {
 			return ObjectSchemaSpec{}, fmt.Errorf("parse layer-2 schema object: %w", err)
@@ -1556,7 +1562,10 @@ func DecodeNormalizedFields(payloadJSON string) (map[string]any, error) {
 	if fields == nil {
 		return nil, errors.New("blueprint payload must be a JSON object, not null")
 	}
-	return normalizeNumberMap(fields), nil
+	if _, err := normalizeNumbers(fields, false); err != nil {
+		return nil, err
+	}
+	return fields, nil
 }
 
 func allowsEmptyRequiredString(prop PropertySpec) bool {
@@ -1612,22 +1621,9 @@ func ValidatePayloadAgainstBlueprint(baseSchemaJSON, overrideSchemaJSON, payload
 	if err != nil {
 		return nil, err
 	}
-	rawPayload := strings.TrimSpace(payloadJSON)
-	if len(rawPayload) > MaxBlueprintPayloadBytes {
-		return nil, fmt.Errorf("blueprint payload exceeds %d bytes", MaxBlueprintPayloadBytes)
-	}
-	fields := map[string]any{}
-	if rawPayload != "" {
-		if err := decodeJSONWithNumbers(rawPayload, &fields); err != nil {
-			return nil, fmt.Errorf("blueprint payload must be a valid JSON object: %w", err)
-		}
-		if fields == nil {
-			return nil, errors.New("blueprint payload must be a JSON object, not null")
-		}
-	}
-
-	if len(spec.Properties) == 0 && len(spec.Required) == 0 && (spec.AdditionalProperties == nil || *spec.AdditionalProperties) {
-		return normalizeNumberMap(fields), nil
+	fields, err := DecodeNormalizedFields(payloadJSON)
+	if err != nil {
+		return nil, err
 	}
 
 	for _, reqField := range spec.Required {
@@ -1656,56 +1652,84 @@ func ValidatePayloadAgainstBlueprint(baseSchemaJSON, overrideSchemaJSON, payload
 
 	for name, prop := range spec.Properties {
 		val, exists := fields[name]
-		if !exists || val == nil {
+		if !exists {
 			continue
+		}
+		if val == nil {
+			return nil, fmt.Errorf("field %q cannot be null", name)
 		}
 		if err := validateFieldValue(name, prop, val); err != nil {
 			return nil, err
 		}
 	}
 
-	return normalizeNumberMap(fields), nil
+	return fields, nil
 }
 
-func normalizeValueRecursive(v any) any {
-	switch typed := v.(type) {
+// The schema itself must be portable to JavaScript. Payload integers can
+// span the full signed 64-bit range and are handed to CEL as int64.
+func normalizeNumbers(v any, schema bool) (any, error) {
+	switch x := v.(type) {
 	case json.Number:
-		if i, err := typed.Int64(); err == nil {
-			return i
+		i, f, integer, ok := asCanonicalNumber(x)
+		if !ok {
+			return nil, errors.New("number would lose precision in the blueprint payload")
 		}
-		if f, fErr := typed.Float64(); fErr == nil {
-			return f
+		if !integer {
+			return f, nil
 		}
-		return typed.String()
+		const safe = 1<<53 - 1
+		if schema && (i > safe || i < -safe) {
+			return nil, errors.New("schema integer outside the JavaScript safe integer range")
+		}
+		return i, nil
 	case map[string]any:
-		return normalizeNumberMap(typed)
-	case []any:
-		out := make([]any, len(typed))
-		for i, elem := range typed {
-			out[i] = normalizeValueRecursive(elem)
+		for key, item := range x {
+			parsed, err := normalizeNumbers(item, schema)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", key, err)
+			}
+			x[key] = parsed
 		}
-		return out
-	default:
-		return v
+	case []any:
+		for i, item := range x {
+			parsed, err := normalizeNumbers(item, schema)
+			if err != nil {
+				return nil, fmt.Errorf("[%d]: %w", i, err)
+			}
+			x[i] = parsed
+		}
 	}
-}
-
-func normalizeNumberMap(in map[string]any) map[string]any {
-	out := make(map[string]any, len(in))
-	for k, v := range in {
-		out[k] = normalizeValueRecursive(v)
-	}
-	return out
+	return v, nil
 }
 
 func asCanonicalNumber(v any) (int64, float64, bool, bool) {
 	switch tv := v.(type) {
 	case json.Number:
-		if i, err := strconv.ParseInt(tv.String(), 10, 64); err == nil {
+		if i, err := tv.Int64(); err == nil {
 			return i, float64(i), true, true
 		}
-		if f, err := strconv.ParseFloat(tv.String(), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		f, err := tv.Float64()
+		if err != nil {
+			return 0, 0, false, false
+		}
+		// JSON integers may use decimal or exponent notation. Check the
+		// original token when conversion to float could have rounded it.
+		if math.Trunc(f) != f {
 			return 0, f, false, true
+		}
+		if f == 0 {
+			end := strings.IndexAny(tv.String(), "Ee")
+			if end < 0 {
+				end = len(tv)
+			}
+			return 0, 0, true, !strings.ContainsAny(tv.String()[:end], "123456789")
+		}
+		if f >= math.MinInt64 && f <= float64(math.MaxInt64) {
+			exact, ok := new(big.Rat).SetString(tv.String())
+			if ok && exact.IsInt() && exact.Num().IsInt64() {
+				return exact.Num().Int64(), f, true, true
+			}
 		}
 		return 0, 0, false, false
 	case int64:
@@ -1791,6 +1815,23 @@ func isAllowedRFC3986Byte(b byte) bool {
 	return false
 }
 
+// Use a bare mailbox with a dotted domain, as in the SDK form.
+var mailboxLocal = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+/=?^_{|}~.\x60-]+$`)
+var domainLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+func validMailbox(s string) bool {
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || len(local) > 64 || len(s) > 254 || !mailboxLocal.MatchString(local) || strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") || !strings.Contains(domain, ".") {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if !domainLabel.MatchString(label) {
+			return false
+		}
+	}
+	return true
+}
+
 // isValidRFC3986URI validates an RFC 3986 URI with a valid scheme (including opaque URIs
 // such as `sid:cfs:fjordbank:payments` and `urn:example:123` without `//host`) while
 // rejecting spaces, ASCII control characters, illegal characters, missing schemes, empty
@@ -1824,10 +1865,15 @@ func isValidRFC3986URI(s string) bool {
 	if err != nil || u.Scheme == "" {
 		return false
 	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
 	rest := s[colonIdx+1:]
 	lowerScheme := strings.ToLower(scheme)
 	if lowerScheme == "http" || lowerScheme == "https" {
-		return strings.HasPrefix(rest, "//") && u.Hostname() != ""
+		return strings.HasPrefix(rest, "//") && !strings.HasPrefix(rest, "///") && u.Hostname() != ""
 	}
 	if strings.HasPrefix(rest, "//") {
 		return u.Host != "" || (lowerScheme == "file" && u.Path != "")
@@ -1979,7 +2025,7 @@ func validateFieldValue(name string, prop PropertySpec, val any) error {
 		}
 		switch prop.Format {
 		case "email":
-			if _, err := mail.ParseAddress(s); err != nil {
+			if !validMailbox(s) {
 				return fmt.Errorf("field %q must be a valid email address", name)
 			}
 		case "uri":
@@ -2005,24 +2051,8 @@ func validateFieldValue(name string, prop PropertySpec, val any) error {
 		}
 
 	case "integer":
-		var num float64
-		switch tv := val.(type) {
-		case json.Number:
-			iv, err := strconv.ParseInt(tv.String(), 10, 64)
-			if err != nil {
-				return fmt.Errorf("field %q must be an integer", name)
-			}
-			num = float64(iv)
-		case int64:
-			num = float64(tv)
-		case int:
-			num = float64(tv)
-		case float64:
-			if math.IsNaN(tv) || math.IsInf(tv, 0) || math.Trunc(tv) != tv {
-				return fmt.Errorf("field %q must be an integer", name)
-			}
-			num = tv
-		default:
+		_, num, integer, ok := asCanonicalNumber(val)
+		if !ok || !integer {
 			return fmt.Errorf("field %q must be an integer", name)
 		}
 		if err := checkNumericConstraints(name, prop, num); err != nil {
