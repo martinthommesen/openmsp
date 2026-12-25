@@ -1,4 +1,3 @@
-import { timestampDate } from "@bufbuild/protobuf/wkt"
 import {
   type AnonymizedBlastRadiusSummary,
   type CorrelatedChangeEvent,
@@ -12,6 +11,7 @@ import { tokens } from "@openmsp/ui/tokens.stylex"
 import * as stylex from "@stylexjs/stylex"
 import React, { useId, useState } from "react"
 
+import { EventTime } from "./EventTime"
 import { ui } from "./workspace.styles"
 
 export const layerNames: Record<SidEntityLayer, string> = {
@@ -91,56 +91,165 @@ const styles = stylex.create({
   active: {
     borderColor: tokens.accent,
     backgroundColor: tokens.bgSelected,
-    boxShadow: `inset 3px 0 0 ${tokens.accent}`,
+    outline: "1px solid",
+    outlineColor: tokens.accent,
+    outlineOffset: "-2px",
+    ":focus-visible": {
+      outlineColor: tokens.focusRing,
+      outlineOffset: "2px",
+      outlineWidth: "2px",
+    },
   },
+  record: {
+    fontSize: "0.875rem",
+    minInlineSize: 0,
+    paddingBlock: "0.75rem",
+    borderTopWidth: "1px",
+    borderTopStyle: "solid",
+    borderTopColor: tokens.borderDefault,
+    display: "grid",
+    gap: "0.375rem",
+    overflowWrap: "anywhere",
+  },
+  summary: {
+    fontSize: "0.8125rem",
+    fontWeight: 600,
+    paddingBlock: "0.375rem",
+    textDecorationLine: "underline",
+    textUnderlineOffset: "0.2em",
+    cursor: "pointer",
+    ":hover": { color: tokens.textSecondary },
+    ":focus-visible": {
+      outlineStyle: "solid",
+      outlineWidth: "2px",
+      outlineColor: tokens.focusRing,
+      outlineOffset: "2px",
+    },
+  },
+  facts: {
+    display: "grid",
+    gap: "0.5rem",
+    fontSize: "0.8125rem",
+    marginBlock: "0.375rem 0",
+    marginInline: 0,
+    minInlineSize: 0,
+  },
+  fact: {
+    minInlineSize: 0,
+    display: "grid",
+    gap: "0.25rem",
+    alignItems: "baseline",
+    gridTemplateColumns: {
+      default: "7.5rem minmax(0,1fr)",
+      "@container (inline-size < 26rem)": "minmax(0,1fr)",
+    },
+  },
+  value: { margin: 0, minInlineSize: 0, display: "grid", gap: "0.25rem" },
   item: { fontSize: "0.875rem", overflowWrap: "anywhere" },
 })
 
 const ref = (tenantId: string, uri: string) => JSON.stringify([tenantId, uri])
 const distance = (hops: number) => (hops === 1 ? "1 hop" : `${hops} hops`)
 
+function Fact({ label, values }: { label: string; values: readonly string[] }) {
+  if (!values.length) return null
+  return (
+    <div {...stylex.props(styles.fact)}>
+      <dt>{label}</dt>
+      <dd {...stylex.props(styles.value)}>
+        {values.map((v) => (
+          <code key={v} {...stylex.props(ui.mono)}>
+            {v}
+          </code>
+        ))}
+      </dd>
+    </div>
+  )
+}
+
 export function CorrelatedChanges({
   changes,
+  tenantId,
 }: {
   readonly changes: readonly CorrelatedChangeEvent[]
+  readonly tenantId: string
 }) {
   return (
-    <ul {...stylex.props(styles.list)}>
-      {changes.map((change) => (
-        <li
-          key={ref(change.changeTenantId, change.changeUri)}
-          {...stylex.props(ui.listItem, styles.item)}
-        >
-          <div {...stylex.props(ui.rowBetween)}>
-            <strong>
-              {change.changeKind} {change.commitOrRunId || change.changeUri}
-            </strong>
-            {change.occurredAt && (
-              <time
-                {...stylex.props(ui.meta)}
-                dateTime={timestampDate(change.occurredAt).toISOString()}
-              >
-                {timestampDate(change.occurredAt).toLocaleString()}
-              </time>
-            )}
-          </div>
-          <div {...stylex.props(ui.actions, ui.meta)}>
-            {change.dependencyHopsFromOrigin === 0
-              ? "Modified this node"
-              : `${distance(change.dependencyHopsFromOrigin)} from target`}
-            {change.anyModifiedNodeStale && (
-              <StatusBadge tone="warning">Stale node data</StatusBadge>
-            )}
-          </div>
-          {change.rollbackTarget && (
-            <div {...stylex.props(ui.meta)}>
-              Rollback target{" "}
-              <code {...stylex.props(ui.mono)}>{change.rollbackTarget}</code>
-            </div>
-          )}
-        </li>
-      ))}
-    </ul>
+    <>
+      {changes.length === 15 && (
+        <p {...stylex.props(ui.meta)}>
+          Showing up to 15 changes, nearest dependencies first.
+        </p>
+      )}
+      <ol {...stylex.props(styles.list)}>
+        {changes.map((change) => {
+          const id = change.commitOrRunId || change.changeUri
+          const count = change.modifiedNodeUris.length
+          return (
+            <li
+              key={ref(change.changeTenantId, change.changeUri)}
+              {...stylex.props(styles.record)}
+            >
+              <div {...stylex.props(ui.rowBetween)}>
+                <strong>
+                  {change.changeKind} {id}
+                </strong>
+                {change.occurredAt && (
+                  <span {...stylex.props(ui.meta)}>
+                    <EventTime at={change.occurredAt} />
+                  </span>
+                )}
+              </div>
+              <div {...stylex.props(ui.actions, ui.meta)}>
+                {change.dependencyHopsFromOrigin === 0
+                  ? "Modified this node"
+                  : `${distance(change.dependencyHopsFromOrigin)} from target`}
+                {change.anyModifiedNodeStale && (
+                  <StatusBadge tone="warning">Stale node data</StatusBadge>
+                )}
+              </div>
+              {change.changeTenantId !== tenantId && (
+                <div {...stylex.props(ui.meta)}>
+                  Tenant{" "}
+                  <code {...stylex.props(ui.mono)}>
+                    {change.changeTenantId}
+                  </code>
+                </div>
+              )}
+              {change.rollbackTarget && (
+                <div {...stylex.props(ui.meta)}>
+                  Rollback target{" "}
+                  <code {...stylex.props(ui.mono)}>
+                    {change.rollbackTarget}
+                  </code>
+                </div>
+              )}
+              <details>
+                <summary {...stylex.props(styles.summary)}>
+                  {count
+                    ? `${count} modified ${count === 1 ? "node" : "nodes"}`
+                    : "Change details"}
+                  <VisuallyHidden> for {id}</VisuallyHidden>
+                </summary>
+                <dl {...stylex.props(styles.facts)}>
+                  <Fact label="Change" values={[change.changeUri]} />
+                  {change.authorIdentityUri && (
+                    <Fact label="Author" values={[change.authorIdentityUri]} />
+                  )}
+                  {change.repoUrl && (
+                    <Fact label="Repository" values={[change.repoUrl]} />
+                  )}
+                  <Fact
+                    label="Modified nodes"
+                    values={change.modifiedNodeUris}
+                  />
+                </dl>
+              </details>
+            </li>
+          )
+        })}
+      </ol>
+    </>
   )
 }
 
@@ -169,9 +278,7 @@ export function BlastRadiusGraph({
     ]),
   )
   const active =
-    byId.get(selected) ??
-    byId.get(ref(primaryTenantId, primaryResourceUri)) ??
-    nodes[0]
+    byId.get(selected) ?? byId.get(ref(primaryTenantId, primaryResourceUri))
   const redacted = redactedSummary?.redactedTotalCfsCount ?? 0
 
   function endpoint(tenantId: string, uri: string) {
@@ -213,7 +320,7 @@ export function BlastRadiusGraph({
       {impactedServices.map((service) => (
         <div
           key={ref(service.tenantId, service.cfsUri)}
-          {...stylex.props(ui.listItem, styles.item)}
+          {...stylex.props(styles.record)}
         >
           <div {...stylex.props(ui.rowBetween)}>
             <strong>{service.cfsName || service.cfsUri}</strong>
@@ -242,7 +349,7 @@ export function BlastRadiusGraph({
           )}
         </div>
       ))}
-      {(active || edges.length > 0) && (
+      {(nodes.length > 0 || edges.length > 0) && (
         <section aria-labelledby={heading} {...stylex.props(ui.formStack)}>
           <h3 id={heading} {...stylex.props(ui.heading)}>
             Dependencies ({edges.length})
@@ -297,7 +404,7 @@ export function BlastRadiusGraph({
               ))}
             </ul>
           )}
-          {nodes.length > 1 &&
+          {(nodes.length > 1 || !active) &&
             nodes
               .filter((n) => !connected.has(ref(n.tenantId, n.sidUri)))
               .map((n) => endpoint(n.tenantId, n.sidUri))}

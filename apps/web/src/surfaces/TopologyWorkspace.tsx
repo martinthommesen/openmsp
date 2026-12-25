@@ -1,4 +1,3 @@
-import { timestampDate } from "@bufbuild/protobuf/wkt"
 import { SidEntityLayer, type PageResponse } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, StatusBadge } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -22,7 +21,13 @@ import {
   TopologyCommand,
   type TopologyEdit,
 } from "../components/TopologyCommand"
-import { TopologyImpact, QueryFailure } from "../components/TopologyImpact"
+import { LoadMore } from "../components/LoadMore"
+import {
+  TopologyImpact,
+  useTopologyImpact,
+  QueryFailure,
+} from "../components/TopologyImpact"
+import { EventTime } from "../components/EventTime"
 import { ui } from "../components/workspace.styles"
 import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
@@ -63,7 +68,17 @@ const styles = stylex.create({
   },
   selected: {
     backgroundColor: tokens.bgSelected,
-    boxShadow: `inset 3px 0 0 ${tokens.accent}`,
+    outlineColor: tokens.accent,
+    outlineStyle: "solid",
+    outlineWidth: "1px",
+    outlineOffset: "-1px",
+    borderRadius: tokens.radiusSm,
+    ":hover": { backgroundColor: tokens.bgSelected },
+    ":focus-visible": {
+      outlineColor: tokens.focusRing,
+      outlineOffset: "1px",
+      outlineWidth: "2px",
+    },
   },
 })
 
@@ -87,11 +102,15 @@ const page = (pageToken: string) => ({
 
 function PageControls({
   query,
+  heading,
+  list,
   label,
   empty,
   count,
   total,
 }: {
+  heading: React.RefObject<HTMLHeadingElement | null>
+  list: React.RefObject<HTMLUListElement | null>
   query: UseInfiniteQueryResult
   label: "nodes" | "aliases"
   empty: string
@@ -104,34 +123,38 @@ function PageControls({
         ? "node"
         : "alias"
       : label
-  const more = () => {
-    if (!query.isFetching) void query.fetchNextPage({ cancelRefetch: false })
-  }
   return (
     <>
-      {query.isError && (
+      {query.isError && !query.isFetchNextPageError && (
         <QueryFailure
           label={label}
-          retry={query.isFetchNextPageError ? more : () => void query.refetch()}
+          retry={() => query.refetch()}
+          destination={heading}
           error={query.error}
           pending={query.isFetching}
         />
       )}
       <div {...stylex.props(ui.rowBetween)}>
         <span role="status" {...stylex.props(ui.meta)}>
-          {query.isPending
-            ? `Loading ${label}…`
-            : count
-              ? `${count}${Number(total) > count ? ` of ${total}` : ""} ${noun}`
-              : query.isError
-                ? ""
-                : empty}
+          {query.isPaused
+            ? "Waiting for a connection"
+            : query.isPending
+              ? `Loading ${label}…`
+              : count
+                ? `${count}${Number(total) > count ? ` of ${total}` : ""} ${noun}`
+                : query.isError
+                  ? ""
+                  : empty}
         </span>
-        {query.hasNextPage && !query.isError && (
-          <Button compact disabled={query.isFetching} onClick={more}>
-            {query.isFetchingNextPage ? "Loading…" : `Load more ${label}`}
-          </Button>
-        )}
+        <LoadMore
+          query={query}
+          count={count}
+          noun={label}
+          active={!query.isPaused}
+          focus={(i) =>
+            list.current?.children[i]?.querySelector("button")?.focus()
+          }
+        />
       </div>
     </>
   )
@@ -174,6 +197,10 @@ function TopologyEditor({
     message: string
   } | null>(null)
   const search = useRef<HTMLInputElement>(null)
+  const nodeList = useRef<HTMLUListElement>(null)
+  const aliasList = useRef<HTMLUListElement>(null)
+  const nodeHeading = useRef<HTMLHeadingElement>(null)
+  const aliasHeading = useRef<HTMLHeadingElement>(null)
   const inputId = useId()
   const errorId = useId()
   const { requestTargetTenantChange, requestHeaderTenantChange, switchDialog } =
@@ -187,6 +214,8 @@ function TopologyEditor({
     setSubmitted(initial)
   }, [initial])
 
+  const impact = useTopologyImpact(tenantId, uri)
+  const selected = impact.matched ?? uri
   const inventory = useInfiniteQuery({
     ...paging,
     queryKey: [...key, "inventory", layer],
@@ -246,7 +275,7 @@ function TopologyEditor({
           <InlineAlert {...banner} onDismiss={() => setBanner(null)} />
         )}
         <div {...stylex.props(ui.columns)}>
-          <TopologyImpact tenantId={tenantId} uri={uri}>
+          <TopologyImpact impact={impact}>
             <form
               hidden={!tenantId}
               onSubmit={(e) => {
@@ -288,7 +317,13 @@ function TopologyEditor({
           {tenantId && (
             <section {...stylex.props(ui.panel)}>
               <div {...stylex.props(ui.panelHeader)}>
-                <h2 {...stylex.props(ui.heading)}>SID inventory</h2>
+                <h2
+                  ref={nodeHeading}
+                  tabIndex={-1}
+                  {...stylex.props(ui.heading)}
+                >
+                  SID inventory
+                </h2>
                 {canEdit && (
                   <Button compact onClick={() => setEdit({ kind: "attest" })}>
                     Attest resource
@@ -310,18 +345,18 @@ function TopologyEditor({
                 </select>
               </label>
               {nodes.length > 0 && (
-                <ul {...stylex.props(styles.entries)}>
+                <ul ref={nodeList} {...stylex.props(styles.entries)}>
                   {nodes.map((n) => (
                     <li key={n.sidUri}>
                       <button
                         type="button"
-                        aria-pressed={n.sidUri === uri}
+                        aria-pressed={n.sidUri === selected}
                         onClick={() => inspect(n.sidUri)}
                         {...stylex.props(
                           ui.formStack,
                           styles.entry,
                           styles.node,
-                          n.sidUri === uri && styles.selected,
+                          n.sidUri === selected && styles.selected,
                         )}
                       >
                         <span {...stylex.props(ui.rowBetween, ui.full)}>
@@ -343,6 +378,9 @@ function TopologyEditor({
               )}
               <PageControls
                 query={inventory}
+                heading={nodeHeading}
+                list={nodeList}
+                key={layer}
                 label="nodes"
                 empty={
                   layer
@@ -358,7 +396,13 @@ function TopologyEditor({
         {tenantId && (
           <section {...stylex.props(ui.panel)}>
             <div {...stylex.props(ui.panelHeader)}>
-              <h2 {...stylex.props(ui.heading)}>Entity aliases</h2>
+              <h2
+                ref={aliasHeading}
+                tabIndex={-1}
+                {...stylex.props(ui.heading)}
+              >
+                Entity aliases
+              </h2>
               {canEdit && (
                 <Button
                   compact
@@ -374,7 +418,7 @@ function TopologyEditor({
               )}
             </div>
             {aliases.length > 0 && (
-              <ul {...stylex.props(styles.entries)}>
+              <ul ref={aliasList} {...stylex.props(styles.entries)}>
                 {aliases.map((a) => (
                   <li
                     key={a.aliasUri}
@@ -393,14 +437,7 @@ function TopologyEditor({
                         {a.updatedAt && (
                           <>
                             {" "}
-                            ·{" "}
-                            <time
-                              dateTime={timestampDate(
-                                a.updatedAt,
-                              ).toISOString()}
-                            >
-                              {timestampDate(a.updatedAt).toLocaleString()}
-                            </time>
+                            · <EventTime at={a.updatedAt} />
                           </>
                         )}
                       </span>
@@ -440,6 +477,8 @@ function TopologyEditor({
             )}
             <PageControls
               query={mappings}
+              heading={aliasHeading}
+              list={aliasList}
               label="aliases"
               empty="No aliases yet. An alias connects an external telemetry URI to a canonical SID."
               count={aliases.length}

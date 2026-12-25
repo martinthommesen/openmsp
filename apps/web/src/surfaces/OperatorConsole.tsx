@@ -28,7 +28,7 @@ import { TriageQueue } from "../components/TriageQueue"
 import { PriorityBadge, priorityRank, SeverityBadge } from "../components/TicketStatus"
 import { SlaStatus } from "../components/SlaStatus"
 import { ui } from "../components/workspace.styles"
-import { TopologyImpact } from "../components/TopologyImpact"
+import { TicketImpact } from "../components/TopologyImpact"
 import { OperatorShellHeader } from "../components/OperatorShellHeader"
 import { OrderProgress } from "../components/OrderProgress"
 import { WorkItemAttachmentsPanel } from "../components/WorkItemAttachmentsPanel"
@@ -564,7 +564,7 @@ export function OperatorConsole({
                   items={scopeAuthorizedItems}
                 />
               )}
-              <TopologyImpact
+              <TicketImpact
                 tenantId={activeWorkItem.tenantId}
                 uri={activeWorkItem.primaryResourceUri}
               />

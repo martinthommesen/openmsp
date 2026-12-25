@@ -1,4 +1,3 @@
-import { timestampDate } from "@bufbuild/protobuf/wkt"
 import type { HubSubscription } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert, ModalDialog, StatusBadge } from "@openmsp/ui"
 import * as stylex from "@stylexjs/stylex"
@@ -8,10 +7,11 @@ import { useShellContext } from "../router"
 import { runWithResilientRpc } from "../runtime/openmsp_data"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import {
-  LoadMore,
   inventoryStyles,
   type useIntegrationInventory,
 } from "./IntegrationInventory"
+import { LoadMore } from "./LoadMore"
+import { EventTime } from "./EventTime"
 import { ui } from "./workspace.styles"
 
 function destination(sub: HubSubscription) {
@@ -340,8 +340,7 @@ export function WebhookDeliveries({
                   </p>
                   {d.status === "pending" && d.nextAttemptAt && (
                     <p {...stylex.props(ui.meta)}>
-                      Next attempt{" "}
-                      {timestampDate(d.nextAttemptAt).toLocaleString()}
+                      Next attempt <EventTime at={d.nextAttemptAt} />
                     </p>
                   )}
                 </li>

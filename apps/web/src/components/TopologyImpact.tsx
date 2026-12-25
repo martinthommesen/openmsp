@@ -9,15 +9,7 @@ import { topologyScope } from "../runtime/topology"
 import { BlastRadiusGraph, CorrelatedChanges } from "./BlastRadiusGraph"
 import { ui } from "./workspace.styles"
 
-export function TopologyImpact({
-  tenantId,
-  uri,
-  children,
-}: {
-  readonly tenantId: string
-  readonly uri: string
-  readonly children?: React.ReactNode
-}) {
+export function useTopologyImpact(tenantId: string, uri: string) {
   const { persona } = useShellContext()
   const scope = topologyScope(persona, tenantId)
   const enabled = !!tenantId && !!uri && persona.role !== "client_requester"
@@ -52,7 +44,42 @@ export function TopologyImpact({
         { signal },
       ),
   })
-  const data = blast.isFetching ? undefined : blast.data
+  const data =
+    enabled && blast.isSuccess && !blast.isPaused ? blast.data : undefined
+  return {
+    tenantId,
+    uri,
+    enabled,
+    target,
+    blast,
+    changes,
+    data,
+    matched: data?.matchedTargetSidUris[0],
+  }
+}
+
+export function TicketImpact({
+  tenantId,
+  uri,
+}: {
+  tenantId: string
+  uri: string
+}) {
+  const impact = useTopologyImpact(tenantId, uri)
+  return <TopologyImpact impact={impact} />
+}
+
+export function TopologyImpact({
+  impact,
+  children,
+}: {
+  readonly impact: ReturnType<typeof useTopologyImpact>
+  readonly children?: React.ReactNode
+}) {
+  const { tenantId, uri, enabled, target, blast, changes, data, matched } =
+    impact
+  const report = React.useRef<HTMLHeadingElement>(null)
+  const history = React.useRef<HTMLHeadingElement>(null)
   const summary = data?.redactedSummary
   const unknown = (summary?.unresolvedTargetCount ?? 0) > 0
   const count =
@@ -61,12 +88,14 @@ export function TopologyImpact({
   return (
     <section {...stylex.props(ui.panel)}>
       <div {...stylex.props(ui.panelHeader)}>
-        <h2 {...stylex.props(ui.heading)}>
+        <h2 ref={report} tabIndex={-1} {...stylex.props(ui.heading)}>
           {children ? "Blast Radius & Changes" : "Topology Blast Radius"}
         </h2>
         {enabled && (
           <span role="status">
-            {blast.isError ? (
+            {blast.isPaused ? (
+              "Impact unavailable offline"
+            ) : blast.isError ? (
               <StatusBadge tone="critical">Impact Query Failed</StatusBadge>
             ) : blast.isPending || blast.isFetching ? (
               "Checking impact…"
@@ -99,12 +128,24 @@ export function TopologyImpact({
         <>
           <div {...stylex.props(ui.meta)}>
             Results for <code {...stylex.props(ui.mono)}>{uri}</code>
+            {matched && matched !== uri && (
+              <div>
+                Resolved target{" "}
+                <code {...stylex.props(ui.mono)}>{matched}</code>
+              </div>
+            )}
           </div>
-          {blast.isError ? (
+          {blast.isPaused ? (
+            <InlineAlert
+              tone="warning"
+              message="Reconnect to check service impact. The graph will refresh automatically."
+            />
+          ) : blast.isError ? (
             <QueryFailure
               label="impact"
               error={blast.error}
-              retry={() => void blast.refetch()}
+              retry={() => blast.refetch()}
+              destination={report}
               pending={blast.isFetching}
             />
           ) : unknown ? (
@@ -122,23 +163,28 @@ export function TopologyImpact({
                   />
                 )}
                 <BlastRadiusGraph
-                  key={JSON.stringify(target)}
+                  key={JSON.stringify([...target, matched])}
                   nodes={data.subgraphNodes ?? []}
                   edges={data.subgraphEdges ?? []}
                   impactedServices={data.authorizedImpactedServices ?? []}
                   redactedSummary={summary}
-                  primaryResourceUri={uri}
+                  primaryResourceUri={matched ?? uri}
                   primaryTenantId={tenantId}
                 />
               </>
             )
           )}
-          <h3 {...stylex.props(ui.heading)}>Changes in the last 2 hours</h3>
-          {changes.isError ? (
+          <h3 ref={history} tabIndex={-1} {...stylex.props(ui.heading)}>
+            Changes in the last 2 hours
+          </h3>
+          {changes.isPaused ? (
+            <p {...stylex.props(ui.meta)}>Reconnect to load recent changes.</p>
+          ) : changes.isError ? (
             <QueryFailure
               label="changes"
               error={changes.error}
-              retry={() => void changes.refetch()}
+              retry={() => changes.refetch()}
+              destination={history}
               pending={changes.isFetching}
             />
           ) : changes.isPending || changes.isFetching ? (
@@ -146,10 +192,13 @@ export function TopologyImpact({
               Checking recent changes…
             </p>
           ) : changes.data.changes?.length ? (
-            <CorrelatedChanges changes={changes.data.changes} />
-          ) : blast.isPending || blast.isFetching ? null : !unknown &&
-            !blast.isError &&
-            data ? (
+            <CorrelatedChanges
+              changes={changes.data.changes}
+              tenantId={tenantId}
+            />
+          ) : blast.isPaused ||
+            blast.isPending ||
+            blast.isFetching ? null : !unknown && !blast.isError && data ? (
             <p {...stylex.props(ui.meta)}>No changes found within four hops.</p>
           ) : (
             <p {...stylex.props(ui.meta)}>
@@ -167,11 +216,13 @@ export function QueryFailure({
   label,
   error,
   retry,
+  destination,
   pending,
 }: {
   readonly label: string
   readonly error: unknown
-  readonly retry: () => void
+  readonly retry: () => Promise<unknown>
+  readonly destination: React.RefObject<HTMLElement | null>
   readonly pending: boolean
 }) {
   return (
@@ -181,7 +232,15 @@ export function QueryFailure({
         message={`Could not load ${label}. ${error instanceof Error ? error.message : "Try again."}`}
       />
       <div {...stylex.props(ui.actions)}>
-        <Button compact disabled={pending} onClick={retry}>
+        <Button
+          compact
+          disabled={pending}
+          onClick={() => {
+            // The retry control can unmount as soon as a new request starts.
+            destination.current?.focus()
+            void retry()
+          }}
+        >
           Retry {label}
         </Button>
       </div>

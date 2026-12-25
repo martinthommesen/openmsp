@@ -1,4 +1,3 @@
-import { timestampDate } from "@bufbuild/protobuf/wkt"
 import { type AgentTraceFrame, TracePhase } from "@openmsp/rpc-contracts"
 import { Button, InlineAlert } from "@openmsp/ui"
 import { tokens } from "@openmsp/ui/tokens.stylex"
@@ -7,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { canKeepHistory } from "../runtime/agentRuns"
 import { getClients } from "../runtime/openmsp_data"
-import { eventTime } from "../runtime/time"
+import { EventTime } from "./EventTime"
 import { ui } from "./workspace.styles"
 
 const phases: Partial<Record<TracePhase, string>> = {
@@ -237,12 +236,9 @@ export function TraceSteps(props: Props) {
                     {phases[frame.phase] ?? "Event"}
                   </strong>
                   {frame.timestamp && (
-                    <time
-                      {...stylex.props(ui.mono)}
-                      dateTime={timestampDate(frame.timestamp).toISOString()}
-                    >
-                      {eventTime.format(timestampDate(frame.timestamp))}
-                    </time>
+                    <span {...stylex.props(ui.mono)}>
+                      <EventTime at={frame.timestamp} />
+                    </span>
                   )}
                 </div>
                 <p {...stylex.props(ui.description)}>{frame.summary}</p>

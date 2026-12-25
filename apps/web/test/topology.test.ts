@@ -157,3 +157,83 @@ it("distinguishes a newly attested resource with no dependencies from an unresol
   expect(result.authorizedImpactedServices).toEqual([])
   expect(result.subgraphNodes[0]?.displayName).toBe("Remote probe")
 })
+
+it("walks dependency paths for impact and history and all edges for a bounded subgraph", async () => {
+  const api = demo()
+  const tenantId = bank
+  const { aliases } = await api.listEntityAliases({ tenantId })
+  const { aliasUri, canonicalSidUri } = aliases[0]!
+  const database = "sid:resource:rds:payments-pg-primary"
+  const party = "sid:party:fjordbank-retail"
+  const service = (await api.listPortalServices({ tenantId })).services[0]!
+    .sidUri
+  const impact = (...targetSidUris: string[]) =>
+    api.getBlastRadius({ targetTenantId: tenantId, targetSidUris })
+  const selected = await impact(
+    aliasUri,
+    canonicalSidUri,
+    "  " + aliasUri + " ",
+  )
+  expect(selected.matchedTargetSidUris).toEqual([canonicalSidUri])
+  expect(selected.authorizedImpactedServices[0]?.minHopDistance).toBe(2)
+  expect(
+    (await impact(database)).authorizedImpactedServices[0]?.minHopDistance,
+  ).toBe(3)
+  expect((await impact(party)).authorizedImpactedServices).toEqual([])
+  const history = async (
+    originSidUri: string,
+    maxHops = 0,
+    lookbackSeconds = 0,
+  ) =>
+    (
+      await api.correlateRecentChanges({
+        tenantId,
+        originSidUri,
+        maxHops,
+        lookbackSeconds,
+      })
+    ).changes
+  expect((await history(aliasUri))[0]?.dependencyHopsFromOrigin).toBe(0)
+  expect((await history(database))[0]?.dependencyHopsFromOrigin).toBe(1)
+  expect(await history(service, 1)).toEqual([])
+  expect((await history(service, 2))[0]?.dependencyHopsFromOrigin).toBe(2)
+  expect(await history(service, 2, 3)).toEqual([])
+  expect(await history(party)).toEqual([])
+  const group = await api.getServiceSubgraph({
+    tenantId,
+    rootSidUri: party,
+    maxDepth: 1,
+  })
+  expect(group.nodes.map((n) => n.sidUri)).toEqual([service, party])
+  expect(group.edges.map((e) => e.predicate)).toEqual(["SUBSCRIBES_TO"])
+  const aroundAlias = await api.getServiceSubgraph({
+    tenantId,
+    rootSidUri: aliasUri,
+    maxDepth: 1,
+  })
+  expect(aroundAlias.edges).toHaveLength(3)
+  expect(aroundAlias.nodes.map((n) => n.sidUri)).toContain(canonicalSidUri)
+  expect(aroundAlias.nodes.map((n) => n.sidUri)).not.toContain(service)
+  expect(
+    (
+      await api.getServiceSubgraph({
+        tenantId,
+        rootSidUri: "sid:resource:unknown",
+      })
+    ).nodes,
+  ).toEqual([])
+  for (const request of [
+    () => history(aliasUri, 7),
+    () => history(aliasUri, -1),
+    () => history(aliasUri, 1, 604801),
+    () => history(aliasUri, 1, -1),
+    () => history("   "),
+    () => api.getNode({ tenantId, sidUri: "  " }),
+    () =>
+      api.getServiceSubgraph({ tenantId, rootSidUri: aliasUri, maxDepth: 7 }),
+    () => api.getServiceSubgraph({ tenantId, rootSidUri: "  " }),
+  ])
+    await expect(request()).rejects.toMatchObject({
+      code: Code.InvalidArgument,
+    })
+})

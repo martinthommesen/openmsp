@@ -27,6 +27,7 @@ import { refreshCollectionsFromStream } from "../runtime/openmsp_data"
 import { eventTime } from "../runtime/time"
 import { useCommandAttempts } from "../runtime/useCommandAttempts"
 import { TraceSteps } from "./TraceSteps"
+import { EventTime } from "./EventTime"
 import { ui } from "./workspace.styles"
 
 type Status = {
@@ -450,10 +451,7 @@ function RunDetail({
       <div {...stylex.props(styles.identity)}>
         {run.createdAt && (
           <p {...stylex.props(ui.meta)}>
-            Started{" "}
-            <time dateTime={timestampDate(run.createdAt).toISOString()}>
-              {started(run)}
-            </time>
+            Started <EventTime at={run.createdAt} />
           </p>
         )}
         <span {...stylex.props(ui.mono)}>Execution {run.id}</span>

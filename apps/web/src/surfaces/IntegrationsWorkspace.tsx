@@ -20,9 +20,9 @@ import {
 import {
   InventoryHeader,
   inventoryStyles,
-  LoadMore,
   useIntegrationInventory,
 } from "../components/IntegrationInventory"
+import { LoadMore } from "../components/LoadMore"
 import * as stylex from "@stylexjs/stylex"
 import { useQueryClient } from "@tanstack/react-query"
 import { useId, useRef, useState } from "react"
