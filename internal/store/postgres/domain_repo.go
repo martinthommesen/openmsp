@@ -618,7 +618,7 @@ func scanBlueprintRow(scan func(dest ...any) error) (*v1.Blueprint, error) {
 	if err := scan(
 		&bp.Id, &bp.ProviderId, &bp.OwnerTenantId, &bp.Key,
 		&bp.MajorVersion, &bp.MinorVersion, &kindStr, &bp.Title, &bp.Description,
-		&bp.JsonSchema, &bp.UiFormLayoutJson, &celRaw,
+		(*blueprintDocument)(&bp.JsonSchema), (*blueprintDocument)(&bp.UiFormLayoutJson), &celRaw,
 		&bp.FulfillmentWorkflowName, &tierStr,
 		&bp.GitopsSourceRef, &statStr, &bp.GitopsManaged, &bp.GitopsManifestSha256, &createdAt,
 	); err != nil {

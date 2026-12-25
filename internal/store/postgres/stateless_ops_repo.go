@@ -633,7 +633,7 @@ func scanWorkItemBaseRow(scan func(dest ...any) error) (*v1.WorkItem, error) {
 		&sqlState, &wi.StatusChangeReason, &sevStr, &wi.Priority, &visStr,
 		&wi.RequesterPseudonymId, &wi.AssignedTeamId, &wi.AssigneePseudonymId,
 		&wi.PrimaryResourceUri, &wi.ImpactedCfsUris, &wi.BlueprintId,
-		&wi.PinnedOverrideId, &wi.PinnedOverrideVersion, &wi.CustomFieldsJson,
+		&wi.PinnedOverrideId, &wi.PinnedOverrideVersion, (*blueprintDocument)(&wi.CustomFieldsJson),
 		&wi.SlaPolicyId, &wi.TemporalWorkflowId,
 		&plannedStart, &plannedEnd, &actualStart, &actualEnd,
 		&wi.ChangeType, &wi.RiskLevel, &wi.Version,
@@ -698,7 +698,7 @@ func scanOrderItem(row pgx.Row) (*v1.ServiceOrderItem, string, error) {
 	var createdAt, updatedAt time.Time
 	if sErr := row.Scan(
 		&oi.Id, &parentID, &oi.ItemCode, &actionStr, &stateStr,
-		&oi.BlueprintId, &oi.TargetCfsUri, &oi.ServiceCharacteristicsJson,
+		&oi.BlueprintId, &oi.TargetCfsUri, (*blueprintDocument)(&oi.ServiceCharacteristicsJson),
 		&oi.ReliesOnItemCodes, &oi.TemporalChildWfId, &createdAt, &updatedAt,
 	); sErr != nil {
 		return nil, "", sErr

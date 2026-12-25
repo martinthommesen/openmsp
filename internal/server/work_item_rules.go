@@ -299,9 +299,9 @@ func (s *ControlPlaneServer) evaluateWorkItemTransitionGuard(ctx context.Context
 	if s.State.CEL == nil {
 		return connect.NewError(connect.CodeUnavailable, errors.New("transition evaluator unavailable"))
 	}
-	fields, _ := blueprint.DecodeNormalizedFields(wi.CustomFieldsJson)
-	if fields == nil {
-		fields = map[string]any{}
+	fields, err := blueprint.DecodeNormalizedFields(wi.CustomFieldsJson)
+	if err != nil {
+		return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("cannot evaluate transition using stored custom fields: %w", err))
 	}
 	envStr, _ := fields["environment"].(string)
 	fromCanon := postgres.FromSQLLifecycleState(postgres.ToSQLLifecycleState(wi.Kind, wi.LifecycleState))

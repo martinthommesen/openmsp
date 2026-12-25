@@ -5,6 +5,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/martinthommesen/openmsp/gen/go/openmsp/v1"
+	"github.com/martinthommesen/openmsp/internal/blueprint"
 	"github.com/martinthommesen/openmsp/internal/id"
 	"github.com/martinthommesen/openmsp/internal/store/postgres"
 )
@@ -41,5 +42,23 @@ func TestWorkItemRulesNeverSubstituteCurrentCatalog(t *testing.T) {
 	}
 	if err := cp.evaluateWorkItemTransitionGuard(ctx, sess, wi, "RESOLVED"); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("transition without historical rules: %v", err)
+	}
+}
+
+func TestGuardRequiresReadableStoredFields(t *testing.T) {
+	state, cp, _, _, _ := v101StartMemServer(t)
+	ctx := t.Context()
+	sess := postgres.SessionContext{}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	bp := &v1.Blueprint{Id: id.NewV7(), Key: "guard.test", MajorVersion: 1, CelRules: &v1.BlueprintCelRules{TransitionGuardExpr: "true"}}
+	wi := &v1.WorkItem{Id: id.NewV7(), BlueprintId: bp.Id, Kind: v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET, LifecycleState: "OPEN", CustomFieldsJson: `{"cores":2}`}
+	state.workItemPins[wi.Id] = blueprint.Pins{bp.Id: blueprint.Capture(bp, nil)}
+	if err := cp.evaluateWorkItemTransitionGuard(ctx, sess, wi, "RESOLVED"); err != nil {
+		t.Fatal(err)
+	}
+	wi.CustomFieldsJson = `{"cores":9223372036854775808}`
+	if err := cp.evaluateWorkItemTransitionGuard(ctx, sess, wi, "RESOLVED"); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("guard used empty values for unreadable fields: %v", err)
 	}
 }

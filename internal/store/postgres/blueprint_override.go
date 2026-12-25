@@ -55,7 +55,7 @@ func scanOverride(scan func(...any) error) (*v1.TenantBlueprintOverride, error) 
 	var capStr string
 	var updatedAt time.Time
 	if err := scan(&ov.Id, &ov.TenantId, &ov.ProviderId, &ov.BlueprintKey, &ov.CompatibleMajorVersion, &ov.OverrideVersion,
-		&ov.SchemaSubtypePatchJson, &celRaw, &capStr, &ov.Enabled, &updatedAt); err != nil {
+		(*blueprintDocument)(&ov.SchemaSubtypePatchJson), &celRaw, &capStr, &ov.Enabled, &updatedAt); err != nil {
 		return nil, err
 	}
 	if capStr != "" {
