@@ -205,6 +205,19 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
 
     // Mock customer-VPC ArgoCD server (reachable only inside customer VPC!)
     let argoRev = "a81f2c9"
+    const checkout = () => ({
+      metadata: { name: "payments-checkout", namespace: "argocd" },
+      spec: {
+        destination: { name: "no-oslo-edge-1", namespace: "payments" },
+      },
+      status: {
+        sync: { status: "Synced", revision: argoRev },
+        health: { status: "Healthy" },
+        resources: [
+          { kind: "Deployment", namespace: "payments", name: "checkout-api" },
+        ],
+      },
+    })
     const vpcArgo = http.createServer((req, res) => {
       const chunks: Array<Buffer> = []
       req.on("data", (c: Buffer) => chunks.push(c))
@@ -214,19 +227,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           res.end(
             JSON.stringify({
               items: [
-                {
-                  metadata: { name: "payments-checkout", namespace: "argocd" },
-                  spec: {
-                    destination: { name: "no-oslo-edge-1", namespace: "payments" },
-                  },
-                  status: {
-                    sync: { status: "Synced", revision: argoRev },
-                    health: { status: "Healthy" },
-                    resources: [
-                      { kind: "Deployment", namespace: "payments", name: "checkout-api" },
-                    ],
-                  },
-                },
+                checkout(),
               ],
             }),
           )
@@ -237,14 +238,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           req.url === "/api/v1/applications/payments-checkout"
         ) {
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "Synced", revision: argoRev },
-                health: { status: "Healthy" },
-              },
-            }),
-          )
+          res.end(JSON.stringify(checkout()))
           return
         }
         if (
@@ -256,14 +250,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           }
           argoRev = body.revision ?? argoRev
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "Synced", revision: argoRev },
-                health: { status: "Healthy" },
-              },
-            }),
-          )
+          res.end(JSON.stringify(checkout()))
           return
         }
         res.writeHead(404).end()
@@ -275,7 +262,7 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
     const cpMasterSecret = "control-plane-capability-master-secret-32b"
     const argoInput = {
       application: "payments-checkout",
-      target_sid_uri: "sid:resource:k8s:fjord-prod:prod-payments/deploy/checkout-api",
+      target_sid_uri: "sid:resource:k8s:no-oslo-edge-1:payments/deploy/checkout-api",
       target_revision: "7f3d901",
       expected_current_revision: "a81f2c9",
       endpoint_url: `http://127.0.0.1:${argoPort}`,
@@ -984,56 +971,47 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
       req.on("end", () => {
         res.setHeader("Content-Type", "application/json")
         // ArgoCD endpoints
-        if (req.method === "GET" && url.pathname === "/api/v1/applications/edge-app") {
+        if (
+          req.method === "GET" &&
+          url.pathname === "/api/v1/applications/edge-app"
+        ) {
           res.writeHead(200)
-          if (argoSyncPosts === 0) {
-            res.end(
-              JSON.stringify({
-                status: {
-                  sync: { status: "Synced", revision: "a81f2c9" },
-                  health: { status: "Healthy" },
-                },
-              }),
-            )
-            return
-          }
-          if (argoState === "degraded") {
-            res.end(
-              JSON.stringify({
-                status: {
-                  sync: { status: "OutOfSync", revision: "a81f2c9" },
-                  health: { status: "Degraded" },
-                },
-              }),
-            )
-            return
-          }
-          if (argoState === "progressing") {
-            res.end(
-              JSON.stringify({
-                status: {
-                  sync: { status: "Synced", revision: "7f3d901" },
-                  health: { status: "Progressing" },
-                },
-              }),
-            )
-            return
-          }
+          const state = argoSyncPosts === 0 ? "initial" : argoState
+          const old = state === "initial" || state === "degraded"
           res.end(
             JSON.stringify({
+              metadata: { name: "edge-app" },
+              spec: {
+                destination: { name: "fjord-prod", namespace: "prod-payments" },
+              },
               status: {
-                sync: { status: "Synced", revision: "7f3d901" },
-                health: { status: "Healthy" },
+                resources: [{ kind: "Deployment", name: "checkout-api" }],
+                sync: {
+                  status: state === "degraded" ? "OutOfSync" : "Synced",
+                  revision: old ? "a81f2c9" : "7f3d901",
+                },
+                health: {
+                  status:
+                    state === "degraded"
+                      ? "Degraded"
+                      : state === "progressing"
+                        ? "Progressing"
+                        : "Healthy",
+                },
               },
             }),
           )
           return
         }
-        if (req.method === "POST" && url.pathname === "/api/v1/applications/edge-app/sync") {
+        if (
+          req.method === "POST" &&
+          url.pathname === "/api/v1/applications/edge-app/sync"
+        ) {
           argoSyncPosts += 1
           res.writeHead(200)
           res.end(
             JSON.stringify({
+              metadata: { name: "edge-app" },
               status: {
                 sync: { status: "OutOfSync", revision: "a81f2c9" },
                 health: { status: "Progressing" },
@@ -1045,13 +1023,22 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         // GitHub endpoints
         if (
           req.method === "GET" &&
-          url.pathname === "/repos/fjordbank/gitops/branches/openmsp/revert-a81f2c9"
+          url.pathname ===
+            "/repos/fjordbank/gitops/branches/openmsp/revert-a81f2c9"
         ) {
           res.writeHead(200)
-          res.end(JSON.stringify({ name: "openmsp/revert-a81f2c9", commit: { sha: "beef1234" } }))
+          res.end(
+            JSON.stringify({
+              name: "openmsp/revert-a81f2c9",
+              commit: { sha: "beef1234" },
+            }),
+          )
           return
         }
-        if (req.method === "POST" && url.pathname === "/repos/fjordbank/gitops/pulls") {
+        if (
+          req.method === "POST" &&
+          url.pathname === "/repos/fjordbank/gitops/pulls"
+        ) {
           res.writeHead(201)
           res.end(
             JSON.stringify({
@@ -1064,13 +1051,18 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         // Kubernetes endpoints
         if (
           req.method === "GET" &&
-          url.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+          url.pathname ===
+            "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
         ) {
           res.writeHead(200)
           if (k8sRestartPatches === 0) {
             res.end(
               JSON.stringify({
-                metadata: { name: "checkout-api", generation: 2, resourceVersion: "100" },
+                metadata: {
+                  name: "checkout-api",
+                  generation: 2,
+                  resourceVersion: "100",
+                },
                 spec: { replicas: 2 },
                 status: {
                   observedGeneration: 2,
@@ -1085,7 +1077,11 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
           }
           res.end(
             JSON.stringify({
-              metadata: { name: "checkout-api", generation: 3, resourceVersion: "101" },
+              metadata: {
+                name: "checkout-api",
+                generation: 3,
+                resourceVersion: "101",
+              },
               spec: { replicas: 2 },
               status: k8sRolloutReady
                 ? {
@@ -1108,13 +1104,18 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
         }
         if (
           req.method === "PATCH" &&
-          url.pathname === "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
+          url.pathname ===
+            "/apis/apps/v1/namespaces/payments/deployments/checkout-api"
         ) {
           k8sRestartPatches += 1
           res.writeHead(200)
           res.end(
             JSON.stringify({
-              metadata: { name: "checkout-api", generation: 3, resourceVersion: "101" },
+              metadata: {
+                name: "checkout-api",
+                generation: 3,
+                resourceVersion: "101",
+              },
             }),
           )
           return
@@ -1171,13 +1172,18 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
               status: {
                 phase: "Running",
                 conditions: [{ type: "Ready", status: "True" }],
-                containerStatuses: [{ name: "api", ready: true, state: { running: {} } }],
+                containerStatuses: [
+                  { name: "api", ready: true, state: { running: {} } },
+                ],
               },
             }),
           )
           return
         }
-        if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods/bad-0") {
+        if (
+          req.method === "GET" &&
+          url.pathname === "/api/v1/namespaces/payments/pods/bad-0"
+        ) {
           res.writeHead(200)
           res.end(
             JSON.stringify({
@@ -1199,20 +1205,30 @@ describe("@openmsp/edge-worker Zero-Trust SPIFFE mTLS 1.3, Ed25519 Verification 
                 phase: "Running",
                 conditions: [{ type: "Ready", status: "False" }],
                 containerStatuses: [
-                  { name: "api", ready: false, state: { waiting: { reason: "CrashLoopBackOff" } } },
+                  {
+                    name: "api",
+                    ready: false,
+                    state: { waiting: { reason: "CrashLoopBackOff" } },
+                  },
                 ],
               },
             }),
           )
           return
         }
-        if (req.method === "DELETE" && url.pathname.startsWith("/api/v1/namespaces/payments/pods/")) {
+        if (
+          req.method === "DELETE" &&
+          url.pathname.startsWith("/api/v1/namespaces/payments/pods/")
+        ) {
           k8sDeleteCalls += 1
           res.writeHead(200)
           res.end(JSON.stringify({ status: "Success" }))
           return
         }
-        if (req.method === "GET" && url.pathname === "/api/v1/namespaces/payments/pods") {
+        if (
+          req.method === "GET" &&
+          url.pathname === "/api/v1/namespaces/payments/pods"
+        ) {
           res.writeHead(200)
           const member = (name: string, uid: string) => ({
             name,

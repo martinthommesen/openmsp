@@ -754,6 +754,11 @@ const verifyEdgeRemediationConvergence = (params: {
       }
     }
 
+    const targetSidUri =
+      typeof inputObj["target_sid_uri"] === "string"
+        ? inputObj["target_sid_uri"]
+        : ""
+
     // 2. ArgoCD Rollback (`K01`): verify Synced + expected revision + Healthy via read-only GET!
     if (params.toolName === "argocd.rollbackToRevision") {
       const submitOutcome =
@@ -786,6 +791,7 @@ const verifyEdgeRemediationConvergence = (params: {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         const ver = yield* Effect.scoped(
           verifyArgoApplicationConvergence(params.toolCtx, {
+            targetSidUri,
             application,
             expectedRevision,
             ...(inputEndpoint ? { endpointUrl: inputEndpoint } : {}),
@@ -826,10 +832,6 @@ const verifyEdgeRemediationConvergence = (params: {
       )
     }
 
-    const targetSidUri =
-      typeof inputObj["target_sid_uri"] === "string"
-        ? inputObj["target_sid_uri"]
-        : ""
     // 3. Kubernetes workload rollouts (`K22`): verify observedGeneration & replica readiness!
     if (
       params.toolName === "k8s.rolloutRestart" ||

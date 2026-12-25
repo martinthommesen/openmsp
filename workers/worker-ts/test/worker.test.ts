@@ -1,3 +1,4 @@
+import { checkoutApplication } from "./argo_application.js"
 import { providerJournal } from "./provider_journal.js"
 import { DeterministicSreReasoningLayer } from "./deterministic_reasoning.js"
 import { execFileSync } from "node:child_process"
@@ -404,14 +405,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
           req.url === "/api/v1/applications/payments-checkout"
         ) {
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "Synced", revision: currentArgoRev },
-                health: { status: "Healthy" },
-              },
-            }),
-          )
+          res.end(JSON.stringify(checkoutApplication(currentArgoRev)))
           return
         }
         if (
@@ -423,14 +417,7 @@ describe("@openmsp/worker-ts Day-1 Connectors, Closed-Loop Triage & D17 mTLS Hot
           }
           currentArgoRev = body.revision ?? currentArgoRev
           res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "Synced", revision: currentArgoRev },
-                health: { status: "Healthy" },
-              },
-            }),
-          )
+          res.end(JSON.stringify(checkoutApplication(currentArgoRev)))
           return
         }
         if (req.method === "POST" && req.url === "/internal/v1/edge/enqueue") {

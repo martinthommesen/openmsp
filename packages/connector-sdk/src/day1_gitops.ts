@@ -32,9 +32,13 @@ import {
 } from "./index.js"
 
 import {
-  kubernetesResourceSid,
-  sanitizeCollisionSafeSidSegment,
-} from "./sid.js"
+  decodeApplication,
+  decodeApplications,
+  matchesArgoTarget,
+  operationPending,
+  projectApplication,
+  type ArgoApplicationPayload,
+} from "./argo_application.js"
 
 const GIT_SHA_PATTERN = /^[a-f0-9]{7,40}$/
 const GIT_REF_OR_SHA_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/
@@ -114,98 +118,89 @@ export interface ArgoApplicationConvergenceResult {
 
 const operationMarker = "openmsp-operation-id"
 
-interface ArgoOperation {
-  readonly sync?: { readonly revision?: string }
-  readonly info?: ReadonlyArray<{
-    readonly name?: string
-    readonly value?: string
-  }>
-}
-
-interface ArgoApplicationPayload {
-  readonly operation?: ArgoOperation
-  readonly metadata?: {
-    readonly name?: string
-    readonly namespace?: string
-    readonly resourceVersion?: string
-    readonly labels?: Readonly<Record<string, string>>
-  }
-  readonly spec?: {
-    readonly destination?: {
-      readonly name?: string
-      readonly server?: string
-      readonly namespace?: string
-    }
-  }
-  readonly status?: {
-    readonly sync?: {
-      readonly status?: string
-      readonly revision?: string
-    }
-    readonly health?: {
-      readonly status?: string
-      readonly message?: string
-    }
-    readonly operationState?: {
-      readonly operation?: ArgoOperation
-      readonly phase?: string
-      readonly message?: string
-      readonly startedAt?: string
-      readonly finishedAt?: string
-    }
-    readonly history?: ReadonlyArray<{ readonly revision?: string }>
-    readonly changedParameters?: ReadonlyArray<string>
-    readonly resources?: ReadonlyArray<{
-      readonly kind?: string
-      readonly namespace?: string
-      readonly name?: string
-      readonly group?: string
-      readonly version?: string
-    }>
-  }
-}
-
 const parseStrictArgoJsonObject = (
   bodyText: string,
   connectorId: string,
   toolName: string,
   contextLabel: string,
 ): Effect.Effect<ArgoApplicationPayload, ConnectorToolError> =>
-  Effect.suspend(() => {
-    const trimmed = bodyText.trim()
-    if (!trimmed) {
-      return Effect.fail(
-        new ConnectorToolError({
+  Effect.try({
+    try: () => decodeApplication(JSON.parse(bodyText)),
+    catch: () =>
+      new ConnectorToolError({
+        connectorId,
+        toolName,
+        message: `Malformed ${contextLabel} JSON from Argo CD`,
+        retryable: false,
+      }),
+  })
+
+const loadApplication = (
+  ctx: ToolExecutionContext,
+  input: {
+    readonly application: string
+    readonly targetSidUri: string
+    readonly endpointUrl?: string
+  },
+  toolName: string,
+) =>
+  Effect.gen(function* () {
+    const endpoint = yield* resolvePinnedConnectorEndpointUrl(
+      ctx,
+      input.endpointUrl,
+      toolName,
+    )
+    const connectorId = ctx.connectorBindingId
+    if (!endpoint)
+      return yield* Effect.fail(
+        new ConnectorUnconfiguredError({
           connectorId,
           toolName,
-          message: `Empty ${contextLabel} JSON body from ArgoCD`,
+          message: "Argo CD connector endpoint is not configured",
           retryable: false,
         }),
       )
-    }
-    try {
-      const parsed = JSON.parse(trimmed) as unknown
-      if (!isPlainRecord(parsed)) {
-        return Effect.fail(
-          new ConnectorToolError({
-            connectorId,
-            toolName,
-            message: `Malformed ${contextLabel} JSON from ArgoCD: expected object`,
-            retryable: false,
-          }),
-        )
-      }
-      return Effect.succeed(parsed as ArgoApplicationPayload)
-    } catch (err) {
-      return Effect.fail(
-        new ConnectorToolError({
-          connectorId,
-          toolName,
-          message: `Malformed ${contextLabel} JSON from ArgoCD: ${err instanceof Error ? err.message : String(err)}`,
-          retryable: false,
-        }),
+    const fail = (message: string, retryable = false) =>
+      Effect.fail(
+        new ConnectorToolError({ connectorId, toolName, message, retryable }),
       )
-    }
+    if (!SLUG_PATTERN.test(input.application) || !input.targetSidUri)
+      return yield* fail("An application and a topology target are required")
+    const secrets = yield* leaseOptionalSecretMap(ctx)
+    const url = `${endpoint.replace(/\/+$/, "")}/api/v1/applications/${encodeURIComponent(input.application)}`
+    const headers = buildBearerAuthHeaders(secrets)
+    const res = yield* safeConnectorFetch({
+      url,
+      plane: ctx.executionPlane,
+      connectorId,
+      toolName,
+      method: "GET",
+      headers,
+    })
+    if (res.status < 200 || res.status >= 300)
+      return yield* fail(
+        `Argo CD application GET failed with HTTP ${res.status}`,
+        res.status >= 500 || res.status === 429,
+      )
+    const app = yield* parseStrictArgoJsonObject(
+      res.bodyText,
+      connectorId,
+      toolName,
+      "Application",
+    )
+    if (
+      !matchesArgoTarget(
+        app,
+        input.application,
+        input.targetSidUri,
+        endpoint,
+        connectorId,
+      )
+    )
+      return yield* fail(
+        "The live Argo CD application does not match the selected topology target",
+      )
+    return { app, url, headers }
   })
 
 const evaluateArgoApplicationState = (
@@ -216,10 +211,25 @@ const evaluateArgoApplicationState = (
 ): ArgoApplicationConvergenceResult => {
   const observedRevision = (payload.status?.sync?.revision ?? "").trim()
   const syncStatus = (payload.status?.sync?.status ?? "").trim() || "Unknown"
-  const healthStatus = (payload.status?.health?.status ?? "").trim() || "Unknown"
+  const healthStatus =
+    (payload.status?.health?.status ?? "").trim() || "Unknown"
   const operationPhase = (payload.status?.operationState?.phase ?? "").trim()
   const opMessage = (payload.status?.operationState?.message ?? "").trim()
   const healthMessage = (payload.status?.health?.message ?? "").trim()
+
+  if (operationPending(payload)) {
+    return {
+      application,
+      expectedRevision,
+      observedRevision,
+      syncStatus,
+      healthStatus,
+      ...(operationPhase ? { operationPhase } : {}),
+      converged: false,
+      outcome: "PROGRESSING",
+      reason: "Argo CD is processing a sync operation",
+    }
+  }
 
   if (operationPhase === "Failed" || operationPhase === "Error") {
     return {
@@ -250,7 +260,7 @@ const evaluateArgoApplicationState = (
   }
 
   if (mode === "submit") {
-    if (healthStatus === "Progressing" || operationPhase === "Running") {
+    if (healthStatus === "Progressing") {
       return {
         application,
         expectedRevision,
@@ -280,7 +290,8 @@ const evaluateArgoApplicationState = (
   // Strict read-only convergence verification (`K01`):
   // Requires `status.sync.status === "Synced"`, `status.sync.revision === expectedRevision`,
   // AND `status.health.status === "Healthy"` (with non-failing operation phase).
-  const revisionMatches = observedRevision !== "" && observedRevision === expectedRevision
+  const revisionMatches =
+    observedRevision !== "" && observedRevision === expectedRevision
   const syncHealthy = syncStatus === "Synced"
   const appHealthy = healthStatus === "Healthy"
   const operationDone = !operationPhase || operationPhase === "Succeeded"
@@ -349,6 +360,7 @@ export const verifyArgoApplicationConvergence = (
   ctx: ToolExecutionContext,
   input: {
     readonly application: string
+    readonly targetSidUri: string
     readonly expectedRevision: string
     readonly endpointUrl?: string
   },
@@ -361,50 +373,10 @@ export const verifyArgoApplicationConvergence = (
   SecretVault | Scope.Scope
 > =>
   Effect.gen(function* () {
-    const resolvedEndpoint = yield* resolvePinnedConnectorEndpointUrl(
+    const { app: parsed } = yield* loadApplication(
       ctx,
-      input.endpointUrl,
+      input,
       "argocd.verifyConvergence",
-    )
-    if (!resolvedEndpoint) {
-      return yield* Effect.fail(
-        new ConnectorUnconfiguredError({
-          connectorId: ctx.connectorBindingId,
-          toolName: "argocd.verifyConvergence",
-          message:
-            "ArgoCD connector endpoint is not configured; cannot verify live application convergence",
-          retryable: false,
-        }),
-      )
-    }
-
-    const secrets = yield* leaseOptionalSecretMap(ctx)
-    const base = resolvedEndpoint.replace(/\/+$/, "")
-    const res = yield* safeConnectorFetch({
-      url: `${base}/api/v1/applications/${encodeURIComponent(input.application)}`,
-      plane: ctx.executionPlane,
-      connectorId: ctx.connectorBindingId,
-      toolName: "argocd.verifyConvergence",
-      method: "GET",
-      headers: buildBearerAuthHeaders(secrets),
-    })
-
-    if (res.status < 200 || res.status >= 300) {
-      return yield* Effect.fail(
-        new ConnectorToolError({
-          connectorId: ctx.connectorBindingId,
-          toolName: "argocd.verifyConvergence",
-          message: `ArgoCD convergence GET /api/v1/applications/${input.application} failed with HTTP ${res.status}`,
-          retryable: res.status >= 500 || res.status === 429,
-        }),
-      )
-    }
-
-    const parsed = yield* parseStrictArgoJsonObject(
-      res.bodyText,
-      ctx.connectorBindingId,
-      "argocd.verifyConvergence",
-      "Application",
     )
 
     const result = evaluateArgoApplicationState(
@@ -418,7 +390,6 @@ export const verifyArgoApplicationConvergence = (
     const operation =
       parsed.operation ?? parsed.status?.operationState?.operation
     if (
-      parsed.metadata?.name !== input.application ||
       operation?.sync?.revision !== input.expectedRevision ||
       !Array.isArray(operation.info)
     )
@@ -453,7 +424,8 @@ export const submitArgoApplicationSync = (
   input: {
     readonly application: string
     readonly targetRevision: string
-    readonly expectedCurrentRevision?: string
+    readonly targetSidUri: string
+    readonly expectedCurrentRevision: string
     readonly endpointUrl?: string
     readonly prune?: boolean
     readonly toolName?: string
@@ -468,14 +440,7 @@ export const submitArgoApplicationSync = (
 > =>
   Effect.gen(function* () {
     const toolName = input.toolName ?? "argocd.rollbackToRevision"
-    const resolvedEndpoint = yield* resolvePinnedConnectorEndpointUrl(
-      ctx,
-      input.endpointUrl,
-      toolName,
-    )
-
     if (
-      input.expectedCurrentRevision !== undefined &&
       ctx.expectedPreconditionRevision !== undefined &&
       ctx.expectedPreconditionRevision !== "" &&
       ctx.expectedPreconditionRevision !== input.expectedCurrentRevision
@@ -490,77 +455,40 @@ export const submitArgoApplicationSync = (
       )
     }
 
-    if (!resolvedEndpoint) {
+    const { app, url, headers } = yield* loadApplication(ctx, input, toolName)
+    const current = app.status?.sync?.revision?.trim()
+    if (
+      !GIT_SHA_PATTERN.test(input.targetRevision) ||
+      !current ||
+      current !== input.expectedCurrentRevision ||
+      operationPending(app)
+    ) {
       return yield* Effect.fail(
-        new ConnectorUnconfiguredError({
+        new ConnectorToolError({
           connectorId: ctx.connectorBindingId,
           toolName,
           message:
-            "ArgoCD connector endpoint is not configured; refusing synthetic rollout result",
+            "Precondition failed: check the live Git revision and wait for any pending Argo CD operation",
           retryable: false,
         }),
       )
     }
 
-    const secrets = yield* leaseOptionalSecretMap(ctx)
-    const base = resolvedEndpoint.replace(/\/+$/, "")
-    const authHeaders = buildBearerAuthHeaders(secrets, {
-      "Content-Type": "application/json",
-      ...(ctx.idempotencyKey ? { "X-OpenMSP-Idempotency-Key": ctx.idempotencyKey } : {}),
-    })
-
-    // Step 1: Live precondition check against ArgoCD Application revision BEFORE mutating!
-    if (input.expectedCurrentRevision !== undefined) {
-      const getRes = yield* safeConnectorFetch({
-        url: `${base}/api/v1/applications/${encodeURIComponent(input.application)}`,
-        plane: ctx.executionPlane,
-        connectorId: ctx.connectorBindingId,
-        toolName,
-        method: "GET",
-        headers: authHeaders,
-      })
-
-      if (getRes.status < 200 || getRes.status >= 300) {
-        return yield* Effect.fail(
-          new ConnectorToolError({
-            connectorId: ctx.connectorBindingId,
-            toolName,
-            message: `ArgoCD live precondition GET failed with HTTP ${getRes.status}`,
-            retryable: getRes.status >= 500 || getRes.status === 429,
-          }),
-        )
-      }
-
-      const appState = yield* parseStrictArgoJsonObject(
-        getRes.bodyText,
-        ctx.connectorBindingId,
-        toolName,
-        "precondition Application",
-      )
-
-      // Fail closed (`M3H-Q4` / `H-07`): an empty or missing live sync revision MUST reject mutation!
-      const liveRevision = (appState.status?.sync?.revision ?? "").trim()
-      if (liveRevision === "" || liveRevision !== input.expectedCurrentRevision) {
-        return yield* Effect.fail(
-          new ConnectorToolError({
-            connectorId: ctx.connectorBindingId,
-            toolName,
-            message: `Precondition failed: live ArgoCD revision moved from ${input.expectedCurrentRevision} to ${liveRevision || "<empty>"}`,
-            retryable: false,
-          }),
-        )
-      }
-    }
-
     // Step 2: Execute pinned Git revision sync / rollback (non-idempotent POST: never replayed blindly on failover!)
     const syncRes = yield* safeConnectorFetch({
-      url: `${base}/api/v1/applications/${encodeURIComponent(input.application)}/sync`,
+      url: `${url}/sync`,
       plane: ctx.executionPlane,
       connectorId: ctx.connectorBindingId,
       toolName,
       method: "POST",
       idempotent: false,
-      headers: authHeaders,
+      headers: {
+        ...headers,
+        "Content-Type": "application/json",
+        ...(ctx.idempotencyKey
+          ? { "X-OpenMSP-Idempotency-Key": ctx.idempotencyKey }
+          : {}),
+      },
       body: JSON.stringify({
         revision: input.targetRevision,
         prune: input.prune === true,
@@ -588,6 +516,15 @@ export const submitArgoApplicationSync = (
       "sync response",
     )
 
+    if (syncJson.metadata.name !== input.application)
+      return yield* Effect.fail(
+        new ConnectorToolError({
+          connectorId: ctx.connectorBindingId,
+          toolName,
+          message: "Argo CD returned a receipt for a different application",
+          retryable: false,
+        }),
+      )
     const evaluated = evaluateArgoApplicationState(
       input.application,
       input.targetRevision,
@@ -609,17 +546,15 @@ export const submitArgoApplicationSync = (
       healthStatus: evaluated.healthStatus,
       converged: false as const,
       outcome: evaluated.outcome as
-        | "SUBMITTED"
-        | "DEGRADED"
-        | "PROGRESSING"
-        | "FAILED",
+        "SUBMITTED" | "DEGRADED" | "PROGRESSING" | "FAILED",
       ...(providerOperationId ? { providerOperationId } : {}),
     }
   })
 
 export const argoCdInspectDiffTool = defineMcpTool({
   name: "argocd.inspectAppDiff",
-  description: "Reads live vs desired Kubernetes manifest diff and current sync revision",
+  description:
+    "Reads the current and previous Argo CD revisions and changed parameters for the selected application or resource",
   mutationClass: "read_only",
   inputSchema: Schema.Struct({
     application: Schema.String.pipe(Schema.pattern(SLUG_PATTERN)),
@@ -628,58 +563,23 @@ export const argoCdInspectDiffTool = defineMcpTool({
   }),
   outputSchema: Schema.Struct({
     currentRevision: Schema.String.pipe(Schema.pattern(GIT_REF_OR_SHA_PATTERN)),
-    previousHealthyRevision: Schema.String.pipe(Schema.pattern(GIT_REF_OR_SHA_PATTERN)),
+    previousRevision: Schema.optional(
+      Schema.String.pipe(Schema.pattern(GIT_REF_OR_SHA_PATTERN)),
+    ),
     changedParameters: Schema.Array(Schema.String),
   }),
   resolveTargetUris: (i) => [i.target_sid_uri],
   execute: (ctx, input) =>
     Effect.gen(function* () {
-      const resolvedEndpoint = yield* resolvePinnedConnectorEndpointUrl(
+      const { app: parsed } = yield* loadApplication(
         ctx,
-        input.endpoint_url,
+        {
+          application: input.application,
+          targetSidUri: input.target_sid_uri,
+          endpointUrl: input.endpoint_url,
+        },
         "argocd.inspectAppDiff",
       )
-      if (!resolvedEndpoint) {
-        return yield* Effect.fail(
-          new ConnectorUnconfiguredError({
-            connectorId: ctx.connectorBindingId,
-            toolName: "argocd.inspectAppDiff",
-            message:
-              "ArgoCD connector endpoint is not configured; refusing synthetic diff output",
-            retryable: false,
-          }),
-        )
-      }
-
-      const secrets = yield* leaseOptionalSecretMap(ctx)
-      const base = resolvedEndpoint.replace(/\/+$/, "")
-      const res = yield* safeConnectorFetch({
-        url: `${base}/api/v1/applications/${encodeURIComponent(input.application)}`,
-        plane: ctx.executionPlane,
-        connectorId: ctx.connectorBindingId,
-        toolName: "argocd.inspectAppDiff",
-        method: "GET",
-        headers: buildBearerAuthHeaders(secrets),
-      })
-
-      if (res.status < 200 || res.status >= 300) {
-        return yield* Effect.fail(
-          new ConnectorToolError({
-            connectorId: ctx.connectorBindingId,
-            toolName: "argocd.inspectAppDiff",
-            message: `ArgoCD GET /api/v1/applications/${input.application} failed with HTTP ${res.status}`,
-            retryable: res.status >= 500 || res.status === 429,
-          }),
-        )
-      }
-
-      const parsed = yield* parseStrictArgoJsonObject(
-        res.bodyText,
-        ctx.connectorBindingId,
-        "argocd.inspectAppDiff",
-        "Application",
-      )
-
       const currentRev = (parsed.status?.sync?.revision ?? "").trim()
       if (!currentRev || !GIT_REF_OR_SHA_PATTERN.test(currentRev)) {
         return yield* Effect.fail(
@@ -692,16 +592,14 @@ export const argoCdInspectDiffTool = defineMcpTool({
         )
       }
       const history = parsed.status?.history ?? []
-      const previousRev =
-        [...history]
-          .reverse()
-          .map((h) => h.revision)
-          .find((rev) => rev && rev !== currentRev && GIT_REF_OR_SHA_PATTERN.test(rev)) ??
-        currentRev
+      const previousRevision = history.findLast((entry) => {
+        const rev = entry.revision
+        return rev && rev !== currentRev && GIT_REF_OR_SHA_PATTERN.test(rev)
+      })?.revision
 
       return {
         currentRevision: currentRev,
-        previousHealthyRevision: previousRev,
+        ...(previousRevision ? { previousRevision } : {}),
         changedParameters: [...(parsed.status?.changedParameters ?? [])],
       }
     }),
@@ -710,13 +608,15 @@ export const argoCdInspectDiffTool = defineMcpTool({
 export const argoCdRollbackTool = defineMcpTool({
   name: "argocd.rollbackToRevision",
   description:
-    "Submits a pinned Git revision rollback on an ArgoCD Application after checking mandatory expected_current_revision against live cluster state (must be followed by verifyArgoApplicationConvergence)",
+    "Syncs the entire Argo CD application after checking the target and current revision. Requires separate convergence verification.",
   mutationClass: "state_mutation",
   inputSchema: Schema.Struct({
     application: Schema.String.pipe(Schema.pattern(SLUG_PATTERN)),
     target_sid_uri: Schema.String,
     target_revision: Schema.String.pipe(Schema.pattern(GIT_SHA_PATTERN)),
-    expected_current_revision: Schema.String.pipe(Schema.pattern(GIT_SHA_PATTERN)),
+    expected_current_revision: Schema.String.pipe(
+      Schema.pattern(GIT_SHA_PATTERN),
+    ),
     endpoint_url: Schema.optional(Schema.String),
   }),
   outputSchema: Schema.Struct({
@@ -741,67 +641,13 @@ export const argoCdRollbackTool = defineMcpTool({
     submitArgoApplicationSync(ctx, {
       application: input.application,
       targetRevision: input.target_revision,
+      targetSidUri: input.target_sid_uri,
       expectedCurrentRevision: input.expected_current_revision,
       ...(input.endpoint_url ? { endpointUrl: input.endpoint_url } : {}),
       prune: false,
       toolName: "argocd.rollbackToRevision",
     }),
 })
-
-const deriveArgoClusterSlug = (params: {
-  readonly app: ArgoApplicationPayload
-  readonly configClusterName?: string
-  readonly pinnedServer: string
-  readonly connectorBindingId: string
-}): { readonly rawCluster: string; readonly clusterSlug: string } => {
-  const destName = (params.app.spec?.destination?.name ?? "").trim()
-  if (destName) {
-    return {
-      rawCluster: destName,
-      clusterSlug: sanitizeCollisionSafeSidSegment(destName, 64),
-    }
-  }
-  const destServer = (params.app.spec?.destination?.server ?? "").trim()
-  if (destServer) {
-    try {
-      const parsed = new URL(destServer)
-      const host = parsed.hostname.toLowerCase()
-      const label =
-        host === "kubernetes.default.svc" || host === "kubernetes.default.svc.cluster.local"
-          ? "in-cluster"
-          : parsed.host
-      return {
-        rawCluster: destServer,
-        clusterSlug: sanitizeCollisionSafeSidSegment(label, 64),
-      }
-    } catch {
-      return {
-        rawCluster: destServer,
-        clusterSlug: sanitizeCollisionSafeSidSegment(destServer, 64),
-      }
-    }
-  }
-  if (params.configClusterName && params.configClusterName.trim() !== "") {
-    const clean = params.configClusterName.trim()
-    return {
-      rawCluster: clean,
-      clusterSlug: sanitizeCollisionSafeSidSegment(clean, 64),
-    }
-  }
-  try {
-    const parsedServer = new URL(params.pinnedServer)
-    const fallback = `${parsedServer.hostname}-${params.connectorBindingId}`
-    return {
-      rawCluster: parsedServer.host,
-      clusterSlug: sanitizeCollisionSafeSidSegment(fallback, 64),
-    }
-  } catch {
-    return {
-      rawCluster: params.connectorBindingId,
-      clusterSlug: sanitizeCollisionSafeSidSegment(params.connectorBindingId, 64),
-    }
-  }
-}
 
 export const argoCdConnector = defineConnector<{
   readonly server: string
@@ -822,9 +668,12 @@ export const argoCdConnector = defineConnector<{
   }),
   discoverTopology: (ctx, config) =>
     Effect.gen(function* () {
-      const ambientOpt = yield* Effect.serviceOption(ConnectorHttpTransportConfig)
+      const ambientOpt = yield* Effect.serviceOption(
+        ConnectorHttpTransportConfig,
+      )
       const allowLoopback =
-        ambientOpt._tag === "Some" && ambientOpt.value.allowLoopbackForLocalTest === true
+        ambientOpt._tag === "Some" &&
+        ambientOpt.value.allowLoopbackForLocalTest === true
 
       const pinnedServer = (
         (yield* resolvePinnedConnectorEndpointUrl(
@@ -909,55 +758,35 @@ export const argoCdConnector = defineConnector<{
       }
 
       const parsed = yield* Effect.try({
-        try: () => {
-          const raw = JSON.parse(res.bodyText) as unknown
-          if (!isPlainRecord(raw)) {
-            throw new Error("Expected JSON object from ArgoCD /api/v1/applications")
-          }
-          if (
-            raw["items"] !== undefined &&
-            raw["items"] !== null &&
-            !Array.isArray(raw["items"])
-          ) {
-            throw new Error("Expected 'items' to be an array")
-          }
-          return raw as { readonly items?: ReadonlyArray<ArgoApplicationPayload> | null }
-        },
-        catch: (err) =>
+        try: () => decodeApplications(JSON.parse(res.bodyText)),
+        catch: () =>
           new ConnectorDiscoveryError({
             connectorId: ctx.connectorBindingId,
             connectorType: "gitops.argocd",
-            message: `Malformed ArgoCD applications list JSON: ${err instanceof Error ? err.message : String(err)}`,
+            message: "Malformed Argo CD application list",
             retryable: false,
             assertionsReturned: 0,
           }),
       })
 
       // Genuine empty inventory (`200 { items: [] }`): return 0 assertions, NEVER fabricated demo nodes!
-      const apps = parsed.items ?? []
+      const apps = parsed.items
       if (apps.length === 0) {
         return []
       }
 
-      const assertions: Array<MessageInitShape<typeof GraphAssertionInputSchema>> = []
+      const assertions: Array<
+        MessageInitShape<typeof GraphAssertionInputSchema>
+      > = []
       for (const app of apps) {
-        const rawAppName = (app.metadata?.name ?? "").trim()
-        if (!rawAppName) {
-          continue
-        }
-        const { rawCluster, clusterSlug } = deriveArgoClusterSlug({
-          app,
-          ...(config.cluster_name ? { configClusterName: config.cluster_name } : {}),
-          pinnedServer,
-          connectorBindingId: ctx.connectorBindingId,
-        })
-        const appNamespace =
-          (app.spec?.destination?.namespace ?? app.metadata?.namespace ?? "default").trim() ||
-          "default"
-        const appNamespaceSlug = sanitizeCollisionSafeSidSegment(appNamespace, 64)
-        const appNameSlug = sanitizeCollisionSafeSidSegment(rawAppName, 64)
-        const env = app.metadata?.labels?.["environment"] ?? "production"
-        const rfsUri = `sid:rfs:argocd:${clusterSlug}:${appNamespaceSlug}/${appNameSlug}`
+        const { rawCluster, rawAppName, appNamespace, rfsUri, resources } =
+          projectApplication(
+            app,
+            pinnedServer,
+            ctx.connectorBindingId,
+            config.cluster_name,
+          )
+        const env = app.metadata.labels?.["environment"] ?? "production"
 
         assertions.push({
           assertionKind: AssertionKind.NODE_UPSERT,
@@ -971,28 +800,21 @@ export const argoCdConnector = defineConnector<{
             environment: env,
             sync_revision: (app.status?.sync?.revision ?? "").trim(),
             sync_status: (app.status?.sync?.status ?? "").trim() || "Unknown",
-            health_status: (app.status?.health?.status ?? "").trim() || "Unknown",
+            health_status:
+              (app.status?.health?.status ?? "").trim() || "Unknown",
           }),
           freshnessPolicy: FreshnessPolicy.CONNECTOR_HEARTBEAT_TTL,
           ttlSeconds: 900,
           confidence: 1.0,
         })
 
-        for (const r of app.status?.resources ?? []) {
-          const rawKind = (r.kind ?? "Deployment").trim() || "Deployment"
-          const rawName = (r.name ?? "").trim()
-          if (!rawName) {
-            continue
-          }
-          const rawResNamespace =
-            (r.namespace ?? appNamespace).trim() || "default"
-          const { uri: workloadUri, segment: kindSlug } = kubernetesResourceSid(
-            clusterSlug,
-            rawResNamespace,
-            rawKind,
-            rawName,
-          )
-
+        for (const {
+          kind: rawKind,
+          name: rawName,
+          namespace: rawResNamespace,
+          uri: workloadUri,
+          segment: kindSlug,
+        } of resources) {
           assertions.push({
             assertionKind: AssertionKind.NODE_UPSERT,
             subjectLayer: SidEntityLayer.RESOURCE,

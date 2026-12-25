@@ -873,6 +873,7 @@ export const createOpenMspTemporalActivities = (
             const expectedRevision = String(parsedInput["target_revision"])
             const ver = yield* Effect.scoped(
               verifyArgoApplicationConvergence(toolCtx, {
+                targetSidUri,
                 application,
                 expectedRevision,
                 ...(explicitEndpoint ? { endpointUrl: explicitEndpoint } : {}),

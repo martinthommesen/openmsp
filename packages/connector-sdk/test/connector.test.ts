@@ -1122,6 +1122,166 @@ describe("@openmsp/connector-sdk", () => {
     }
   })
 
+  it("ties Argo CD submission and verification to the discovered application or workload", async () => {
+    const {
+      argoCdInspectDiffTool,
+      argoCdRollbackTool,
+      verifyArgoApplicationConvergence,
+    } = await import("../src/index.js")
+    const application = "payments"
+    const targetSidUri = "sid:resource:k8s:prod:accounts/deploy/ledger"
+    const healthy = {
+      sync: { revision: "7654321", status: "Synced" },
+      health: { status: "Healthy" },
+    }
+    const live = {
+      metadata: { name: application, namespace: "argocd" },
+      spec: { destination: { name: "prod", namespace: "accounts" } },
+      status: {
+        ...healthy,
+        resources: [
+          {
+            name: "ledger",
+            kind: "Deployment",
+            namespace: "accounts",
+            group: "apps",
+          },
+        ],
+      },
+    }
+    let observed: unknown = live
+    let updates = 0
+    const server = await startEphemeralHttpServer((req, res) => {
+      if (req.method === "POST") updates++
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify(observed))
+    })
+    const ctx = {
+      tenantId: DEMO_IDS.tenantFjordBank,
+      connectorBindingId: DEMO_IDS.connectorFjordBankArgo,
+      executionPlane: "CONTROL_PLANE" as const,
+      secretRefUri: "",
+      configuredEndpointUrl: `http://127.0.0.1:${server.port}`,
+    }
+    const services = Layer.merge(
+      makeScopedMemorySecretVaultLayer({}),
+      Layer.succeed(ConnectorHttpTransportConfig, {
+        allowLoopbackForLocalTest: true,
+      }),
+    )
+    const sync = (target: string) =>
+      Effect.runPromise(
+        Effect.either(
+          Effect.scoped(
+            argoCdRollbackTool.execute(ctx, {
+              application,
+              target_sid_uri: target,
+              expected_current_revision: "7654321",
+              target_revision: "abcdef0",
+            }),
+          ),
+        ).pipe(Effect.provide(services)),
+      )
+    const verify = (target: string) =>
+      Effect.runPromise(
+        Effect.either(
+          Effect.scoped(
+            verifyArgoApplicationConvergence(ctx, {
+              application,
+              targetSidUri: target,
+              expectedRevision: "7654321",
+            }),
+          ),
+        ).pipe(Effect.provide(services)),
+      )
+    const inspect = () =>
+      Effect.runPromise(
+        Effect.scoped(
+          argoCdInspectDiffTool.execute(ctx, {
+            application,
+            target_sid_uri: targetSidUri,
+          }),
+        ).pipe(Effect.provide(services)),
+      )
+    try {
+      expect(await inspect()).toEqual({
+        currentRevision: "7654321",
+        changedParameters: [],
+      })
+      observed = {
+        ...live,
+        status: {
+          ...live.status,
+          history: [
+            { revision: "aaaabbb" },
+            { revision: "123abcd" },
+            { revision: "7654321" },
+          ],
+        },
+      }
+      expect(await inspect()).toMatchObject({ previousRevision: "123abcd" })
+      observed = live
+      for (const target of [
+        targetSidUri,
+        "sid:rfs:argocd:prod:accounts/payments",
+      ]) {
+        expect(await sync(target)).toMatchObject({
+          _tag: "Right",
+          right: { converged: false },
+        })
+        expect(await verify(target)).toMatchObject({
+          _tag: "Right",
+          right: { converged: true },
+        })
+      }
+      for (const target of [
+        "sid:rfs:argocd:prod:accounts/billing",
+        "sid:resource:k8s:eu:accounts/deploy/ledger",
+        "sid:resource:k8s:prod:other/deploy/ledger",
+        "sid:resource:k8s:prod:accounts/sts/ledger",
+        "sid:resource:k8s:prod:accounts/deploy/billing",
+      ]) {
+        expect(await sync(target), target).toMatchObject({
+          _tag: "Left",
+          left: { retryable: false },
+        })
+        expect(await verify(target), target).toMatchObject({
+          _tag: "Left",
+          left: { retryable: false },
+        })
+      }
+      for (const value of [
+        { ...live, metadata: { name: "different" } },
+        { ...live, status: healthy },
+        { ...live, status: { ...healthy, resources: [{ name: "ledger" }] } },
+        { ...live, status: { ...healthy, resources: [null] } },
+        {
+          ...live,
+          status: { ...live.status, sync: { ...healthy.sync, revision: 123 } },
+        },
+      ]) {
+        observed = value
+        expect(await sync(targetSidUri)).toMatchObject({
+          _tag: "Left",
+          left: { _tag: "ConnectorToolError" },
+        })
+        expect(await verify(targetSidUri)).toMatchObject({
+          _tag: "Left",
+          left: { _tag: "ConnectorToolError" },
+        })
+      }
+      observed = { ...live, operation: { sync: { revision: "abcdef0" } } }
+      expect(await verify(targetSidUri)).toMatchObject({
+        _tag: "Right",
+        right: { converged: false, outcome: "PROGRESSING" },
+      })
+      expect(await sync(targetSidUri)).toMatchObject({ _tag: "Left" })
+      expect(updates).toBe(2)
+    } finally {
+      await server.close()
+    }
+  })
+
   it("enforces K01/K02/K06/K13/K15: zero synthetic fallbacks, strict ArgoCD convergence, cluster+namespace SID URIs, and verified GitHub/GitLab CHANGE_SUBMITTED", async () => {
     const {
       argoCdConnector,
@@ -1348,74 +1508,48 @@ describe("@openmsp/connector-sdk", () => {
         return
       }
 
-      if (req.method === "GET" && url.pathname === "/api/v1/applications/payments-checkout") {
+      const read =
+        req.method === "GET" &&
+        url.pathname === "/api/v1/applications/payments-checkout"
+      const sync =
+        req.method === "POST" &&
+        url.pathname === "/api/v1/applications/payments-checkout/sync"
+      if (read || sync) {
         res.writeHead(200, { "Content-Type": "application/json" })
-        if (argoMode === "degraded") {
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "OutOfSync", revision: "a81f2c9" },
-                health: { status: "Degraded" },
-              },
-            }),
-          )
-          return
-        }
-        if (argoMode === "progressing") {
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "Synced", revision: "7f3d901" },
-                health: { status: "Progressing" },
-              },
-            }),
-          )
-          return
-        }
-        if (argoMode === "converged") {
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "Synced", revision: "7f3d901" },
-                health: { status: "Healthy" },
-              },
-            }),
-          )
-          return
-        }
-        res.end(
-          JSON.stringify({
-            status: { sync: { status: "Synced", revision: "a81f2c9" }, health: { status: "Healthy" } },
-          }),
-        )
-        return
-      }
-
-      if (req.method === "POST" && url.pathname === "/api/v1/applications/payments-checkout/sync") {
-        if (argoMode === "bad-body") {
-          res.writeHead(200, { "Content-Type": "application/json" })
+        if (sync && argoMode === "bad-body") {
           res.end("!")
           return
         }
-        if (argoMode === "degraded") {
-          res.writeHead(200, { "Content-Type": "application/json" })
-          res.end(
-            JSON.stringify({
-              status: {
-                sync: { status: "OutOfSync", revision: "a81f2c9" },
-                health: { status: "Degraded" },
-              },
-            }),
-          )
-          return
-        }
-        res.writeHead(200, { "Content-Type": "application/json" })
+        const old = sync || argoMode === "degraded" || argoMode === "bad-body"
+        const degraded = argoMode === "degraded"
+        const running = sync && !degraded
         res.end(
           JSON.stringify({
+            metadata: { name: "payments-checkout" },
+            spec: {
+              destination: { name: "fjord-prod", namespace: "prod-payments" },
+            },
             status: {
-              sync: { status: "OutOfSync", revision: "a81f2c9" },
-              health: { status: "Progressing" },
-              operationState: { phase: "Running", startedAt: "2026-12-23T12:00:00Z" },
+              resources: [{ kind: "Deployment", name: "checkout-api" }],
+              sync: {
+                status: degraded || running ? "OutOfSync" : "Synced",
+                revision: old ? "a81f2c9" : "7f3d901",
+              },
+              health: {
+                status: degraded
+                  ? "Degraded"
+                  : running || argoMode === "progressing"
+                    ? "Progressing"
+                    : "Healthy",
+              },
+              ...(running
+                ? {
+                    operationState: {
+                      phase: "Running",
+                      startedAt: "2026-12-23T12:00:00Z",
+                    },
+                  }
+                : {}),
             },
           }),
         )
@@ -1424,7 +1558,8 @@ describe("@openmsp/connector-sdk", () => {
 
       if (
         req.method === "GET" &&
-        url.pathname === "/repos/fjordbank/gitops/branches/openmsp/revert-a81f2c9"
+        url.pathname ===
+          "/repos/fjordbank/gitops/branches/openmsp/revert-a81f2c9"
       ) {
         if (!ghBranchExists) {
           res.writeHead(404, { "Content-Type": "application/json" })
@@ -1633,7 +1768,7 @@ describe("@openmsp/connector-sdk", () => {
         Effect.scoped(
           verifyArgoApplicationConvergence(
             { ...unconfiguredCtx, configuredEndpointUrl: baseUrl },
-            { application: "payments-checkout", expectedRevision: "7f3d901" },
+            { application: "payments-checkout", targetSidUri: argoUnconfInput.target_sid_uri, expectedRevision: "7f3d901" },
           ),
         ).pipe(Effect.provide(baseLayer)),
       )
@@ -1645,7 +1780,7 @@ describe("@openmsp/connector-sdk", () => {
         Effect.scoped(
           verifyArgoApplicationConvergence(
             { ...unconfiguredCtx, configuredEndpointUrl: baseUrl },
-            { application: "payments-checkout", expectedRevision: "7f3d901" },
+            { application: "payments-checkout", targetSidUri: argoUnconfInput.target_sid_uri, expectedRevision: "7f3d901" },
           ),
         ).pipe(Effect.provide(baseLayer)),
       )
@@ -1657,7 +1792,7 @@ describe("@openmsp/connector-sdk", () => {
         Effect.scoped(
           verifyArgoApplicationConvergence(
             { ...unconfiguredCtx, configuredEndpointUrl: baseUrl },
-            { application: "payments-checkout", expectedRevision: "7f3d901" },
+            { application: "payments-checkout", targetSidUri: argoUnconfInput.target_sid_uri, expectedRevision: "7f3d901" },
           ),
         ).pipe(Effect.provide(baseLayer)),
       )

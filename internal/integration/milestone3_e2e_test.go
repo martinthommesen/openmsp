@@ -363,10 +363,10 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		upstreamMu.Unlock()
 
 		appName := "fjord-payments"
-		targetURI := "sid:resource:k8s:fjord:deploy/payments-api"
-		if strings.Contains(promptBody, "sid:resource:k8s:bergen:deploy/grid-controller") {
+		targetURI := "sid:resource:k8s:fjord:payments/deploy/payments-api"
+		if strings.Contains(promptBody, "sid:resource:k8s:bergen:grid/deploy/grid-controller") {
 			appName = "bergen-checkout"
-			targetURI = "sid:resource:k8s:bergen:deploy/grid-controller"
+			targetURI = "sid:resource:k8s:bergen:grid/deploy/grid-controller"
 		}
 
 		structured := map[string]any{
@@ -473,15 +473,25 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		}
 		upstreamMu.Unlock()
 
-		if r.Method == http.MethodGet && len(parts) == 1 {
+		cluster, namespace, workload := "fjord", "payments", "payments-api"
+		if appName == "bergen-checkout" {
+			cluster, namespace, workload = "bergen", "grid", "grid-controller"
+		}
+		reply := func() {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]string{"name": appName},
+				"spec":     map[string]any{"destination": map[string]string{"name": cluster, "namespace": namespace}},
 				"status": map[string]any{
+					"resources":      []map[string]string{{"kind": "Deployment", "name": workload, "namespace": namespace}},
 					"sync":           map[string]any{"status": "Synced", "revision": currRev},
 					"health":         map[string]any{"status": "Healthy"},
 					"operationState": map[string]any{"phase": "Succeeded"},
 				},
 			})
+		}
+		if r.Method == http.MethodGet && len(parts) == 1 {
+			reply()
 			return
 		}
 		if r.Method == http.MethodPost && len(parts) == 2 && parts[1] == "sync" {
@@ -495,14 +505,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				currRev = syncReq.Revision
 			}
 			upstreamMu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"status": map[string]any{
-					"sync":           map[string]any{"status": "Synced", "revision": currRev},
-					"health":         map[string]any{"status": "Healthy"},
-					"operationState": map[string]any{"phase": "Succeeded"},
-				},
-			})
+			reply()
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
@@ -945,7 +948,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
 				SubjectLayer:    v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
-				SubjectUri:      "sid:resource:k8s:bergen:deploy/grid-controller",
+				SubjectUri:      "sid:resource:k8s:bergen:grid/deploy/grid-controller",
 				SubjectSubtype:  "KubernetesDeployment",
 				AttributesJson:  `{"display_name":"deploy/grid-controller","environment":"staging"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
@@ -958,7 +961,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				Predicate:       "DEPENDS_ON",
 				ObjectTenantId:  id.DemoTenantBergenEnergyID,
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
-				ObjectUri:       "sid:resource:k8s:bergen:deploy/grid-controller",
+				ObjectUri:       "sid:resource:k8s:bergen:grid/deploy/grid-controller",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
 				Confidence:      proto.Float64(1),
 			},
@@ -978,7 +981,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				Predicate:       "MODIFIED",
 				ObjectTenantId:  id.DemoTenantBergenEnergyID,
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
-				ObjectUri:       "sid:resource:k8s:bergen:deploy/grid-controller",
+				ObjectUri:       "sid:resource:k8s:bergen:grid/deploy/grid-controller",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
 				Confidence:      proto.Float64(1),
 			},
@@ -1001,7 +1004,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		TenantId:           id.DemoTenantBergenEnergyID,
 		Kind:               v1.WorkItemKind_WORK_ITEM_KIND_TROUBLE_TICKET,
 		Title:              "Staging Grid Controller 5xx Spike",
-		PrimaryResourceUri: "sid:resource:k8s:bergen:deploy/grid-controller",
+		PrimaryResourceUri: "sid:resource:k8s:bergen:grid/deploy/grid-controller",
 		Severity:           v1.SeverityLevel_SEVERITY_LEVEL_MAJOR,
 	}))
 	if err != nil {
@@ -1022,7 +1025,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 			WorkItemID:          bergenWIID,
 			AlarmID:             "",
 			ConnectorBindingID:  bergenArgoID,
-			AffectedResourceURI: "sid:resource:k8s:bergen:deploy/grid-controller",
+			AffectedResourceURI: "sid:resource:k8s:bergen:grid/deploy/grid-controller",
 			ProbableCause:       "DBPoolExhausted",
 			SpecificProblem:     "5xx spike affecting customer alice.vip@fjordbank.no from 84.210.12.9",
 			Severity:            "MAJOR",
@@ -1125,7 +1128,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 			{
 				AssertionKind:   v1.AssertionKind_ASSERTION_KIND_NODE_UPSERT,
 				SubjectLayer:    v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
-				SubjectUri:      "sid:resource:k8s:fjord:deploy/payments-api",
+				SubjectUri:      "sid:resource:k8s:fjord:payments/deploy/payments-api",
 				SubjectSubtype:  "KubernetesDeployment",
 				AttributesJson:  `{"display_name":"deploy/payments-api","environment":"production"}`,
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
@@ -1138,7 +1141,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				Predicate:       "DEPENDS_ON",
 				ObjectTenantId:  id.DemoTenantFjordBankID,
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
-				ObjectUri:       "sid:resource:k8s:fjord:deploy/payments-api",
+				ObjectUri:       "sid:resource:k8s:fjord:payments/deploy/payments-api",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
 				Confidence:      proto.Float64(1),
 			},
@@ -1158,7 +1161,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 				Predicate:       "MODIFIED",
 				ObjectTenantId:  id.DemoTenantFjordBankID,
 				ObjectLayer:     v1.SidEntityLayer_SID_ENTITY_LAYER_RESOURCE,
-				ObjectUri:       "sid:resource:k8s:fjord:deploy/payments-api",
+				ObjectUri:       "sid:resource:k8s:fjord:payments/deploy/payments-api",
 				FreshnessPolicy: v1.FreshnessPolicy_FRESHNESS_POLICY_HUMAN_ATTESTED,
 				Confidence:      proto.Float64(1),
 			},
@@ -1188,7 +1191,7 @@ func TestLiveMilestone3TemporalEdgeAndHybridRagStack(t *testing.T) {
 		AlarmState:          v1.AlarmLifecycleState_ALARM_LIFECYCLE_STATE_RAISED,
 		ProbableCause:       "HighErrorRate5xx",
 		SpecificProblem:     "FjordBank Instant Payments 5xx > 42% after ArgoCD sync a81f2c9",
-		AffectedResourceUri: "sid:resource:k8s:fjord:deploy/payments-api",
+		AffectedResourceUri: "sid:resource:k8s:fjord:payments/deploy/payments-api",
 	}))
 	if err != nil {
 		t.Fatalf("IngestAlarm(FjordBank): %v", err)

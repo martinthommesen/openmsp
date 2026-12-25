@@ -435,7 +435,9 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         res.end(
           JSON.stringify({
             metadata: { name: "checkout" },
+            spec: { destination: { name: "prod", namespace: "payments" } },
             status: {
+              resources: [{ kind: "Deployment", name: "checkout" }],
               ...(observedId
                 ? {
                     operationState: {
@@ -474,7 +476,7 @@ describe("v1.0.1 GA Activity Hardening (K01-K06, K08-K10, K15, K20-K23, K25-K27)
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(
           JSON.stringify({
-            metadata: { resourceVersion: "rv-99" },
+            metadata: { name: "checkout", resourceVersion: "rv-99" },
             status: {
               sync: { status: "OutOfSync", revision: "a81f2c9" },
               health: { status: "Progressing" },

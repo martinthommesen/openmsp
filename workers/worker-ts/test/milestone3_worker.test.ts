@@ -1,3 +1,4 @@
+import { checkoutApplication } from "./argo_application.js"
 import { DeterministicSreReasoningLayer } from "./deterministic_reasoning.js"
 import { providerJournal } from "./provider_journal.js"
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
@@ -139,14 +140,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
       ) {
         seenArgoAuth = String(req.headers["authorization"] ?? "")
         res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(
-          JSON.stringify({
-            status: {
-              sync: { status: "Synced", revision: argoCurrentRev },
-              health: { status: "Healthy" },
-            },
-          }),
-        )
+        res.end(JSON.stringify(checkoutApplication(argoCurrentRev)))
         return
       }
 
@@ -161,14 +155,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
         }
         argoCurrentRev = body.revision ?? argoCurrentRev
         res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(
-          JSON.stringify({
-            status: {
-              sync: { status: "Synced", revision: argoCurrentRev },
-              health: { status: "Healthy" },
-            },
-          }),
-        )
+        res.end(JSON.stringify(checkoutApplication(argoCurrentRev)))
         return
       }
 
@@ -904,14 +891,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
     const mockArgoUpstream = await startLocalServer((req, res) => {
       if (req.url === "/api/v1/applications/payments-checkout" && req.method === "GET") {
         res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(
-          JSON.stringify({
-            status: {
-              sync: { status: "Synced", revision: mockArgoLiveRev },
-              health: { status: "Healthy" },
-            },
-          }),
-        )
+        res.end(JSON.stringify(checkoutApplication(mockArgoLiveRev)))
         return
       }
       if (
@@ -920,14 +900,7 @@ describe("Milestone 3 @openmsp/worker-ts: Live HTTP Connectors, @effect/ai, Tena
       ) {
         mockArgoLiveRev = "7f3d901"
         res.writeHead(200, { "Content-Type": "application/json" })
-        res.end(
-          JSON.stringify({
-            status: {
-              sync: { status: "Synced", revision: mockArgoLiveRev },
-              health: { status: "Healthy" },
-            },
-          }),
-        )
+        res.end(JSON.stringify(checkoutApplication(mockArgoLiveRev)))
         return
       }
       res.writeHead(404).end()

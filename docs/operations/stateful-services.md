@@ -393,6 +393,16 @@ Before the cutover, drain remediation and pause discovery. Export aliases and in
 
 Run discovery on both bindings and verify the shared node with `ListNodeAssertions`. Reassert any manually maintained edges under the current names. Use `TopologyService.IngestAssertions` with the original binding and `EDGE_RETIRE` then `NODE_RETIRE` to withdraw the old sources. This closes their metered presence intervals and updates the graph projection. Check affected tickets and recreate pending proposals against the verified identities before resuming automation.
 
+### Argo CD rollback checks
+
+Before upgrading, drain pending rollback requests on both workers. Confirm that Argo CD returns the application's name and destination, and that its live `status.resources` contains each workload selected for remediation. Inventory fallback labels cannot establish a live destination. Refresh discovery and reissue outdated requests using the canonical target.
+
+Inspection, rollback and recovery read the named Application from the configured server. Its destination must match the selected Argo CD service or the selected resource in its inventory. For example, `sid:rfs:argocd:prod:payments/payments-checkout` identifies an application in the `prod` destination, while `sid:resource:k8s:prod:payments/deploy/checkout` identifies a Deployment it manages. Rollback syncs the **whole application**, including other resources in it.
+
+`argocd.inspectAppDiff` reports `previousRevision` only when history identifies a distinct earlier revision. Check that revision's deployment outcome before using it. History alone provides no evidence of health.
+
+The live revision must match the reviewed revision. Wait for a queued or running operation to finish before submitting another one. The worker checks the target again after submission. It waits for the requested revision, `Synced` and `Healthy` with no pending operation, even when the previous operation had already succeeded. If membership changed, review the new destination and the outcome of any submitted operation before retrying.
+
 ### Kubernetes remediation scope
 
 Set `cluster_name` to the destination’s lowercase DNS name. Set `namespaces` to an array of namespace names to restrict discovery and remediation. An omitted or empty array allows remediation across **all** namespaces permitted by the credential. The discovery setting `include_system_namespaces` does not restrict remediation. Limit the service account’s permissions separately.

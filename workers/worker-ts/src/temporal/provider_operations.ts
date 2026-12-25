@@ -156,6 +156,7 @@ function reconcileSubmission(
       const targetRevision = String(request["target_revision"] ?? "")
       const result = yield* Effect.scoped(
         verifyArgoApplicationConvergence(ctx, {
+          targetSidUri: String(request["target_sid_uri"] ?? ""),
           application,
           expectedRevision: targetRevision,
           ...(typeof request["endpoint_url"] === "string"
